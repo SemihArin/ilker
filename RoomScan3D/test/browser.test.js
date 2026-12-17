@@ -1,106 +1,113 @@
-// node test/browser.test.js — sahte WebXR (sentetik oda derinliği) ile uçtan uca tarayıcı testi
-// Gereksinim: playwright (Chromium). Sunucuyu geçici bir klasörde değil, proje klasöründe başlatır.
+// node test/browser.test.js — sahte WebXR (ARCore biçiminde ham derinlik) ile uçtan uca tarayıcı testi.
+// Gerçek kod yolunu çalıştırır: requestSession → derinlik tamponu → Worker'da TSDF → mesh → oda analizi → kayıt/yükleme.
 const assert = require("assert");
 const path = require("path");
 const fs = require("fs");
+const http = require("http");
 const { chromium } = require("playwright");
 
-const ROOM = { W: 5.0, L: 3.6, H: 2.7, ROT: 0.35, FLOOR: -1.45, CX: 0.2, CZ: -0.3 };
+const sceneSrc = fs.readFileSync(path.join(__dirname, "scene.js"), "utf8");
+const REPEAT = 3; // her poz 3 kare: ilki hızlı dönüş (atlanır), üçüncüsü bayat derinlik (atlanır)
 
-// Tarayıcıya enjekte edilen sahte WebXR: kamera odanın ortasında yavaşça döner, derinlik ışın izlemeyle üretilir
-function mockXR(R) {
-  const cr = Math.cos(R.ROT), sr = Math.sin(R.ROT);
-  function hit(o, d) {
-    const ou = (o[0] - R.CX) * cr + (o[2] - R.CZ) * sr, ov = -(o[0] - R.CX) * sr + (o[2] - R.CZ) * cr;
-    const du = d[0] * cr + d[2] * sr, dv = -d[0] * sr + d[2] * cr;
-    let t = Infinity;
-    for (const [oc, dc, lim] of [[ou, du, R.W / 2], [ov, dv, R.L / 2], [o[1] - (R.FLOOR + R.H / 2), d[1], R.H / 2]]) {
-      if (Math.abs(dc) < 1e-9) continue;
-      const tt = ((dc > 0 ? lim : -lim) - oc) / dc;
-      if (tt > 0 && tt < t) t = tt;
-    }
-    return t;
-  }
-  class FakeLayer { constructor() { this.framebuffer = null; } getViewport() { return { x: 0, y: 0, width: 360, height: 640 }; } }
-  window.XRWebGLLayer = FakeLayer;
-  let frameNo = 0;
+function mockXR(REPEAT) {
+  const scene = makeScene(); // eslint-disable-line no-undef
+  const poses = scanPath(scene, 20); // eslint-disable-line no-undef
+  window.__poses = poses.length * REPEAT;
   const listeners = {};
+  let frameNo = 0, cache = { i: -1 };
+  window.XRWebGLLayer = class { constructor() { this.framebuffer = null; } getViewport() { return { x: 0, y: 0, width: 360, height: 640 }; } };
+  const quat = (M) => {
+    const tr = M[0] + M[5] + M[10];
+    if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; return { w: s / 4, x: (M[6] - M[9]) / s, y: (M[8] - M[2]) / s, z: (M[1] - M[4]) / s }; }
+    if (M[0] > M[5] && M[0] > M[10]) { const s = Math.sqrt(1 + M[0] - M[5] - M[10]) * 2; return { w: (M[6] - M[9]) / s, x: s / 4, y: (M[4] + M[1]) / s, z: (M[8] + M[2]) / s }; }
+    if (M[5] > M[10]) { const s = Math.sqrt(1 + M[5] - M[0] - M[10]) * 2; return { w: (M[8] - M[2]) / s, x: (M[4] + M[1]) / s, y: s / 4, z: (M[9] + M[6]) / s }; }
+    const s = Math.sqrt(1 + M[10] - M[0] - M[5]) * 2; return { w: (M[1] - M[4]) / s, x: (M[8] + M[2]) / s, y: (M[9] + M[6]) / s, z: s / 4 };
+  };
+  function frameFor(n) {
+    const i = Math.min(poses.length - 1, Math.floor(n / REPEAT));
+    if (cache.i !== i) {
+      const r = renderDepth(scene, window.ScanCore, poses[i], 160, 90, 1.15, 9 / 16); // eslint-disable-line no-undef
+      cache = { i, r, q: quat(r.M) };
+    }
+    const { r, q } = cache, M = r.M;
+    const view = { projectionMatrix: r.P, transform: { matrix: M, inverse: { matrix: r.Vm }, orientation: q, position: { x: M[12], y: M[13], z: M[14] } } };
+    return {
+      session,
+      getViewerPose: () => ({ emulatedPosition: n < 10, views: [view] }),
+      getHitTestResults: () => [],
+      getDepthInformation: () => ({
+        width: 160, height: 90, rawValueToMeters: 0.001, data: r.data.buffer.slice(0),
+        normDepthBufferFromNormView: { matrix: T_PORTRAIT, inverse: { matrix: T_PORTRAIT_INV } }, // eslint-disable-line no-undef
+      }),
+    };
+  }
   const session = {
-    depthUsage: "cpu-optimized", enabledFeatures: ["local", "depth-sensing", "dom-overlay", "hit-test"],
+    depthUsage: "cpu-optimized", depthDataFormat: "luminance-alpha", depthType: "raw",
+    enabledFeatures: ["local", "depth-sensing", "dom-overlay", "hit-test"],
     renderState: {}, updateRenderState(s) { Object.assign(this.renderState, s); },
     async requestReferenceSpace() { return {}; },
     async requestHitTestSource() { return {}; },
     addEventListener(n, f) { listeners[n] = f; },
     end() { this.ended = true; setTimeout(() => listeners.end && listeners.end()); },
-    requestAnimationFrame(cb) { if (!this.ended) setTimeout(() => { window.__xrFrame = ++frameNo; cb(frameNo * 33, makeFrame(frameNo)); }); },
+    requestAnimationFrame(cb) {
+      if (this.ended) return;
+      setTimeout(() => { const n = ++frameNo; window.__xrFrame = n; cb(n * 150, frameFor(n)); }, 25);
+    },
   };
-  function makeFrame(n) {
-    const C = window.ScanCore;
-    // 3 tur: göğüs hizası, zemine eğik, tavana eğik; ~0.6 rad/s
-    const lap = Math.floor(n / 330), yaw = (n % 330) * 0.02, pitch = [0, -0.7, 0.75, 0][Math.min(lap, 3)];
-    const eye = [0.15 * Math.sin(n * 0.01), 0, 0.15 * Math.cos(n * 0.01)];
-    const fwd = [Math.cos(pitch) * Math.sin(yaw), Math.sin(pitch), -Math.cos(pitch) * Math.cos(yaw)];
-    const Vm = C.lookAt(eye, [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]], [0, 1, 0]);
-    const M = new Float32Array([Vm[0], Vm[4], Vm[8], 0, Vm[1], Vm[5], Vm[9], 0, Vm[2], Vm[6], Vm[10], 0, eye[0], eye[1], eye[2], 1]);
-    // dönüşümden kuaterniyon
-    const tr = M[0] + M[5] + M[10];
-    let q;
-    if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; q = { w: s / 4, x: (M[6] - M[9]) / s, y: (M[8] - M[2]) / s, z: (M[1] - M[4]) / s }; }
-    else if (M[0] > M[5] && M[0] > M[10]) { const s = Math.sqrt(1 + M[0] - M[5] - M[10]) * 2; q = { w: (M[6] - M[9]) / s, x: s / 4, y: (M[4] + M[1]) / s, z: (M[8] + M[2]) / s }; }
-    else if (M[5] > M[10]) { const s = Math.sqrt(1 + M[5] - M[0] - M[10]) * 2; q = { w: (M[8] - M[2]) / s, x: (M[4] + M[1]) / s, y: s / 4, z: (M[9] + M[6]) / s }; }
-    else { const s = Math.sqrt(1 + M[10] - M[0] - M[5]) * 2; q = { w: (M[1] - M[4]) / s, x: (M[8] + M[2]) / s, y: (M[9] + M[6]) / s, z: s / 4 }; }
-    const aspect = 360 / 640, fovy = 1.1, P = C.perspective(fovy, aspect, 0.1, 30), th = Math.tan(fovy / 2);
-    const view = { projectionMatrix: P, transform: { matrix: M, inverse: { matrix: Vm }, orientation: q, position: { x: eye[0], y: eye[1], z: eye[2] } } };
-    return {
-      session,
-      getViewerPose: () => ({ emulatedPosition: n < 20, views: [view] }),
-      getHitTestResults: () => [],
-      getDepthInformation: () => ({
-        getDepthInMeters(nx, ny) {
-          if (nx < 0 || nx > 1 || ny < 0 || ny > 1) throw new RangeError("aralık dışı");
-          const vx = (nx * 2 - 1) * th * aspect, vy = (1 - ny * 2) * th;
-          const d = [M[0] * vx + M[4] * vy - M[8], M[1] * vx + M[5] * vy - M[9], M[2] * vx + M[6] * vy - M[10]];
-          const t = hit(eye, d);
-          return t + (Math.random() - 0.5) * 0.01 * t; // %0.5 gürültü
-        },
-      }),
-    };
-  }
-  Object.defineProperty(navigator, "xr", { value: { isSessionSupported: async () => true, requestSession: async () => session } });
+  Object.defineProperty(navigator, "xr", { value: {
+    isSessionSupported: async () => true,
+    requestSession: async (mode, init) => { window.__xrInit = JSON.parse(JSON.stringify({ mode, ...init, domOverlay: !!init.domOverlay })); return session; },
+  } });
 }
 
 (async () => {
   process.env.PORT = "8765";
   const server = require(path.join(__dirname, "..", "server.js"));
-  await new Promise((r) => server.listening ? r() : server.once("listening", r));
+  await new Promise((r) => (server.listening ? r() : server.once("listening", r)));
+  const shots = process.env.SHOTS || path.join(__dirname, "..", "test-output");
+  fs.mkdirSync(shots, { recursive: true });
   const browser = await chromium.launch({ args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
   const page = await browser.newPage({ viewport: { width: 420, height: 900 }, deviceScaleFactor: 1 });
   const errors = [];
-  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("pageerror", (e) => { errors.push(e.message); console.error("SAYFA HATASI:", e.message); });
   page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
-  await page.addInitScript(mockXR, ROOM);
+  await page.addInitScript({ content: sceneSrc + "\n;(" + mockXR.toString() + ")(" + REPEAT + ");" });
   await page.goto("http://localhost:8765/");
   await page.waitForFunction(() => !document.querySelector("#startAR").disabled);
   await page.click("#startAR");
   await page.waitForSelector("#ar:not(.hidden)");
-  const shotsDir = process.env.SHOTS || path.join(__dirname, "..", "test-output");
-  fs.mkdirSync(shotsDir, { recursive: true });
-  // 3 tur (göğüs, zemin, tavan) = 990 kare + pay
-  await page.waitForFunction(() => window.__xrFrame > 1050, null, { timeout: 120000, polling: 200 });
-  await page.screenshot({ path: path.join(shotsDir, "ar-overlay.png") });
-  await page.click("#arFinish");
-  await page.waitForSelector("#result:not(.hidden)");
-  await page.waitForTimeout(300);
-  const dims = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
-  console.log("Ölçüler:", dims);
-  const num = (s) => parseFloat(s.replace(",", "."));
-  const near = (a, b, tol, w) => assert(Math.abs(a - b) <= tol, `${w}: ${a} ≠ ${b}`);
-  near(num(dims["Uzunluk"]), ROOM.W, 0.08, "uzunluk");
-  near(num(dims["Genişlik"]), ROOM.L, 0.08, "genişlik");
-  near(num(dims["Tavan yüksekliği"]), ROOM.H, 0.06, "yükseklik");
-  await page.screenshot({ path: path.join(shotsDir, "result.png"), fullPage: true });
 
-  // Sunucuya kaydet → listede görün → yeniden aç
+  const init = await page.evaluate(() => window.__xrInit);
+  assert.deepStrictEqual(init.depthSensing.depthTypeRequest, ["raw", "smooth"], "ham derinlik istenmeli");
+  assert.deepStrictEqual(init.depthSensing.usagePreference, ["cpu-optimized"]);
+  assert(init.requiredFeatures.includes("depth-sensing"));
+
+  await page.waitForFunction(() => window.__xrFrame > window.__poses + 6, null, { timeout: 240000, polling: 500 });
+  await page.waitForTimeout(1500); // son önizleme/kapsama
+  await page.screenshot({ path: path.join(shots, "ar-overlay.png") });
+  const stat = await page.evaluate(() => ({ sent: AR.sent, stale: AR.skippedStale, frames: AR.stats.frames, chips: ["#cFloor", "#cWall", "#cCeil"].map((s) => document.querySelector(s).className) })); // eslint-disable-line no-undef
+  console.log("AR:", stat);
+  assert(stat.stale > 50, "bayat derinlik kareleri atlanmalı");
+  assert(stat.frames > 100, "yeterli kare birleştirilmeli");
+  assert(stat.chips.every((c) => c.includes("ok")), "kapsama rozetleri tamamlanmalı: " + stat.chips);
+
+  await page.click("#arFinish");
+  await page.waitForSelector("#result:not(.hidden)", { timeout: 120000 });
+  await page.waitForTimeout(400);
+  const dims = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
+  const walls = await page.$$eval("#wallTable tr", (rows) => rows.map((r) => r.textContent));
+  console.log("Ölçüler:", dims); console.log("Duvarlar:", walls);
+  const num = (s) => parseFloat(s.replace(/\./g, "").replace(",", "."));
+  const near = (a, b, tol, w) => assert(Math.abs(a - b) <= tol, `${w}: ${a} ≠ ${b}`);
+  near(num(dims["Taban alanı"]), 17.48, 0.4, "alan");
+  near(num(dims["Tavan yüksekliği"]), 2.6, 0.05, "yükseklik");
+  near(num(dims["Çevre"]), 18, 0.25, "çevre");
+  assert.strictEqual(walls.length, 6, "6 duvar");
+  assert(walls.some((w) => w.includes("açıklık")), "kapı bulunmalı");
+  assert(await page.$("#plan svg"), "kat planı SVG");
+  await page.screenshot({ path: path.join(shots, "result.png"), fullPage: true });
+
+  // Kaydet → listede → yeniden aç → aynı ölçüler
   await page.fill("#scanName", "test salon");
   await page.click("#saveServer");
   await page.waitForFunction(() => document.querySelector("#log").textContent.startsWith("Kaydedildi"));
@@ -108,24 +115,24 @@ function mockXR(R) {
   await page.click("#back");
   await page.waitForSelector("#scanList button");
   await page.click("#scanList li:first-child button");
-  await page.waitForSelector("#result:not(.hidden)");
-  await page.waitForTimeout(200);
-  const dims2 = await page.$$eval("#dims .metric b", (els) => els.map((e) => e.textContent));
-  assert.strictEqual(dims2[0], dims["Uzunluk"], "yeniden yüklenen tarama aynı ölçüyü vermeli");
-  await page.click("#vTop"); await page.click("#vColor");
-  await page.screenshot({ path: path.join(shotsDir, "result-top.png") });
+  await page.waitForFunction(() => document.querySelector("#resultTitle").textContent.includes("test_salon"));
+  await page.waitForTimeout(300);
+  const dims2 = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
+  assert.strictEqual(dims2["Taban alanı"], dims["Taban alanı"], "yeniden yüklenen tarama aynı alanı vermeli");
+  await page.click("#vTop");
+  await page.screenshot({ path: path.join(shots, "result-top.png") });
+  await page.click("#vTop"); await page.click("#vReset");
+  for (let i = 0; i < 2; i++) await page.click("#vColor");
+  await page.screenshot({ path: path.join(shots, "result-shaded.png") });
 
   // Güvenlik: proje dışı ve gizli dosyalar verilmemeli
-  // Ham istek: yol normalleştirilmeden sunucuya ulaşır
-  const http = require("http");
   const status = (p) => new Promise((res, rej) => http.get({ host: "localhost", port: 8765, path: p }, (r) => { r.resume(); res(r.statusCode); }).on("error", rej));
   for (const u of ["/../../../etc/passwd", "/..%2f..%2f..%2fetc%2fpasswd", "/%2e%2e/%2e%2e/etc/passwd", "/.gitignore", "/key.pem"]) {
-    const c = await status(u);
-    assert(c === 403 || c === 404, u + " → " + c);
+    const c = await status(u); assert(c === 403 || c === 404, u + " → " + c);
   }
-  assert.strictEqual(await status("/scan-core.js"), 200);
-  assert.deepStrictEqual(errors, [], "konsol hataları: " + errors.join("\n"));
+  assert.strictEqual(await status("/tsdf-worker.js"), 200);
+  assert.deepStrictEqual(errors, [], "konsol hataları:\n" + errors.join("\n"));
   fs.unlinkSync(path.join(__dirname, "..", saved));
   await browser.close(); server.close();
-  console.log("TARAYICI TESTİ GEÇTİ ·", shotsDir);
+  console.log("TARAYICI TESTİ GEÇTİ ·", shots);
 })().catch((e) => { console.error(e); process.exit(1); });

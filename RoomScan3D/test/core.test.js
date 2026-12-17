@@ -1,81 +1,145 @@
-// node test/core.test.js — sentetik oda ile çekirdek doğrulaması
+// node test/core.test.js — sentetik L-oda üzerinde TSDF → mesh → oda düzeni doğrulaması
 const assert = require("assert");
 const C = require("../scan-core.js");
+const { makeScene, scanPath, renderDepth, T_PORTRAIT, T_PORTRAIT_INV } = require("./scene.js");
 
-// 4.2 m × 3.1 m × 2.6 m oda, 25° döndürülmüş; zemin y=-1.4 (telefon ~1.4 m yükseklikte başlar)
-const W = 4.2, L = 3.1, H = 2.6, ROT = (25 * Math.PI) / 180, FLOOR = -1.4, CX = 0.3, CZ = -0.4;
-const cr = Math.cos(ROT), sr = Math.sin(ROT);
-// Dünya ışınını oda kutusuyla kes (oda yerel eksenlerine çevirerek)
-function hitRoom(o, d) {
-  const toL = (x, z) => [(x - CX) * cr + (z - CZ) * sr, -(x - CX) * sr + (z - CZ) * cr];
-  const [ou, ov] = toL(o[0], o[2]);
-  const du = d[0] * cr + d[2] * sr, dv = -d[0] * sr + d[2] * cr;
-  let t = Infinity;
-  for (const [oc, dc, lim] of [[ou, du, W / 2], [ov, dv, L / 2], [o[1] - (FLOOR + H / 2), d[1], H / 2]]) {
-    if (Math.abs(dc) < 1e-9) continue;
-    const tt = ((dc > 0 ? lim : -lim) - oc) / dc;
-    if (tt > 0 && tt < t) t = tt;
+let seed = 7; const rng = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const near = (a, b, tol, what) => { assert(Math.abs(a - b) <= tol, `${what}: ${a.toFixed(3)} ≠ ${b} (±${tol})`); console.log(`  ✓ ${what}: ${a.toFixed(3)} (beklenen ${b})`); };
+
+// 1) Geri-izdüşüm + döndürülmüş derinlik tamponu eşlemesi tutarlı mı?
+{
+  const scene = makeScene();
+  const pose = { eye: [0, 0, 0], yaw: 0.3, pitch: -0.2 };
+  const W = 64, H = 36, fovy = 1.1, aspect = 9 / 16;
+  const { data, M, P } = renderDepth(scene, C, pose, W, H, fovy, aspect, () => 0.5);
+  let maxErr = 0;
+  const p = [0, 0, 0], w = [0, 0, 0];
+  for (let r = 0; r < H; r += 3) for (let c = 0; c < W; c += 3) {
+    const d = data[r * W + c] / 1000; if (!d) continue;
+    const u = (c + 0.5) / W, v = (r + 0.5) / H, Ti = T_PORTRAIT_INV;
+    const nx = Ti[0] * u + Ti[4] * v + Ti[12], ny = Ti[1] * u + Ti[5] * v + Ti[13];
+    C.unprojectToView(P, nx, ny, d, p); C.transformPoint(M, p, w);
+    const dir = [w[0] - pose.eye[0], w[1] - pose.eye[1], w[2] - pose.eye[2]], L = Math.hypot(...dir);
+    const t = scene.raycast(pose.eye, dir.map((x) => x / L));
+    maxErr = Math.max(maxErr, Math.abs(t - L));
   }
-  return t;
+  assert(maxErr < 0.002, "geri-izdüşüm hatası " + maxErr);
+  console.log("✓ geri-izdüşüm (döndürülmüş tampon) max hata", maxErr.toFixed(4), "m");
 }
 
-const fovy = (60 * Math.PI) / 180, aspect = 4 / 3;
-const P = C.perspective(fovy, aspect, 0.1, 20);
-const grid = new C.VoxelGrid(0.03);
-const tmp = [0, 0, 0], wp = [0, 0, 0];
-let maxErr = 0;
-for (let yaw = 0; yaw < 360; yaw += 12) {
-  for (const pitch of [-50, -20, 10, 45]) {
-    const eye = [0.2 * Math.cos(yaw), 0, 0.2 * Math.sin(yaw)];
-    const y = (yaw * Math.PI) / 180, p = (pitch * Math.PI) / 180;
-    const fwd = [Math.cos(p) * Math.sin(y), Math.sin(p), -Math.cos(p) * Math.cos(y)];
-    const V = C.lookAt(eye, [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]], [0, 1, 0]);
-    // Kameradan dünyaya = V'nin tersi (katı dönüşüm)
-    const M = new Float32Array([V[0], V[4], V[8], 0, V[1], V[5], V[9], 0, V[2], V[6], V[10], 0, 0, 0, 0, 1]);
-    M[12] = eye[0]; M[13] = eye[1]; M[14] = eye[2];
-    const th = Math.tan(fovy / 2);
-    for (let j = 0; j < 45; j++) for (let i = 0; i < 60; i++) {
-      const nx = (i + 0.5) / 60, ny = (j + 0.5) / 45;
-      // görünüm uzayı ışını (sol-üst köken, y aşağı)
-      const dvx = (nx * 2 - 1) * th * aspect, dvy = (1 - ny * 2) * th;
-      const dw = [M[0] * dvx + M[4] * dvy - M[8], M[1] * dvx + M[5] * dvy - M[9], M[2] * dvx + M[6] * dvy - M[10]];
-      const depth = hitRoom(eye, dw); // düzlem derinliği = ışın parametresi (dz=-1)
-      if (!isFinite(depth) || depth > 6) continue;
-      C.unprojectToView(P, nx, ny, depth, tmp);
-      C.transformPoint(M, tmp, wp);
-      const ex = [eye[0] + dw[0] * depth, eye[1] + dw[1] * depth, eye[2] + dw[2] * depth];
-      maxErr = Math.max(maxErr, Math.hypot(wp[0] - ex[0], wp[1] - ex[1], wp[2] - ex[2]));
-      const n = 0.006; // ~6 mm sensör gürültüsü
-      grid.add(wp[0] + (Math.random() - 0.5) * n, wp[1] + (Math.random() - 0.5) * n, wp[2] + (Math.random() - 0.5) * n, 200, 180, 160);
-    }
-  }
+// 2) Tam tarama simülasyonu
+const scene = makeScene();
+const vol = new C.TSDFVolume({ voxel: 0.04, maxDepth: 5 });
+const W = 160, H = 90, fovy = 1.15, aspect = 9 / 16;
+const poses = scanPath(scene, 22);
+const t0 = Date.now();
+for (const pose of poses) {
+  const { data, M, P } = renderDepth(scene, C, pose, W, H, fovy, aspect, rng);
+  const depth = new Float32Array(W * H);
+  for (let i = 0; i < depth.length; i++) depth[i] = data[i] * 0.001;
+  vol.integrate({ depth, W, H, T: T_PORTRAIT, Tinv: T_PORTRAIT_INV, P, M });
 }
-console.log("geri-izdüşüm max hata (m):", maxErr.toExponential(2));
-assert(maxErr < 1e-4, "geri-izdüşüm hatalı");
+const tInt = (Date.now() - t0) / poses.length;
+console.log(`✓ ${poses.length} kare birleştirildi · ${tInt.toFixed(1)} ms/kare · ${vol.blockCount} blok · ${vol.memoryMB.toFixed(1)} MB`);
 
-const cloud = grid.export(1);
-console.log("voksel:", cloud.count);
-const room = C.analyzeRoom(cloud);
-console.log(room);
-const near = (a, b, tol, what) => { assert(Math.abs(a - b) < tol, `${what}: ${a.toFixed(3)} ≠ ${b}`); };
-near(room.floorY, FLOOR, 0.015, "zemin");
-near(room.height, H, 0.03, "yükseklik");
-near(room.width, L, 0.1, "genişlik");
-near(room.length, W, 0.1, "uzunluk");
+const t1 = Date.now();
+const mesh = vol.extractMesh();
+console.log(`✓ mesh: ${mesh.vcount} köşe, ${mesh.tcount} üçgen · ${Date.now() - t1} ms`);
+assert(mesh.tcount > 20000, "mesh çok küçük");
+// Mesh yüzeyi gerçek yüzeye yakın mı? (rastgele köşeleri yüzeye ışınla)
+{
+  let errs = [];
+  for (let k = 0; k < 2000; k++) {
+    const i = Math.floor(rng() * mesh.vcount);
+    const p = [mesh.pos[i * 3], mesh.pos[i * 3 + 1], mesh.pos[i * 3 + 2]], n = [mesh.nor[i * 3], mesh.nor[i * 3 + 1], mesh.nor[i * 3 + 2]];
+    // normal boyunca dışarıdan içeri ışın
+    const o = [p[0] + n[0] * 0.3, p[1] + n[1] * 0.3, p[2] + n[2] * 0.3];
+    const t = scene.raycast(o, [-n[0], -n[1], -n[2]]);
+    if (isFinite(t)) errs.push(Math.abs(t - 0.3));
+  }
+  errs.sort((a, b) => a - b);
+  const med = errs[errs.length >> 1], p90 = errs[Math.floor(errs.length * 0.9)];
+  console.log(`✓ yüzey hatası: medyan ${(med * 1000).toFixed(1)} mm, %90 ${(p90 * 1000).toFixed(1)} mm`);
+  assert(med < 0.012 && p90 < 0.04, "mesh yüzeyi gerçek yüzeyden uzak");
+}
+// Normal yönleri: zemin köşelerinin normali yukarı bakmalı
+{
+  let ok = 0, tot = 0;
+  for (let i = 0; i < mesh.vcount; i++) if (Math.abs(mesh.pos[i * 3 + 1] - scene.cfg.FLOOR) < 0.02) { tot++; if (mesh.nor[i * 3 + 1] > 0.8) ok++; }
+  assert(ok / tot > 0.9, "zemin normalleri yanlış yönde");
+  // üçgen yönelimi normallerle uyumlu mu
+  let agree = 0, cnt = 0;
+  for (let t = 0; t < mesh.idx.length; t += 3 * 37) {
+    const [a, b, c] = [mesh.idx[t] * 3, mesh.idx[t + 1] * 3, mesh.idx[t + 2] * 3], P = mesh.pos;
+    const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+    const fn = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+    if (fn[0] * mesh.nor[a] + fn[1] * mesh.nor[a + 1] + fn[2] * mesh.nor[a + 2] > 0) agree++; cnt++;
+  }
+  assert(agree / cnt > 0.95, "üçgen yönelimi tutarsız " + agree / cnt);
+  console.log(`✓ normaller: zemin ${(100 * ok / tot).toFixed(0)}% yukarı, üçgen yönelimi ${(100 * agree / cnt).toFixed(0)}% uyumlu`);
+}
+
+// 3) Oda düzeni
+const traj = vol.trajectory;
+const room = C.analyzeMesh(mesh, { trajectory: traj, voxel: vol.voxel });
+assert(room.ok, room.reason);
+console.log("Oda:", { area: room.area.toFixed(2), perim: room.perimeter.toFixed(2), h: room.height.toFixed(3), walls: room.walls.length, band: room.shellBand, closed: room.closed });
+for (const w of room.walls) console.log(`   duvar ${w.length.toFixed(2)} m`, w.openings.map((o) => `${o.kind} ${o.width.toFixed(2)}`).join(", "));
+near(room.floorY, scene.cfg.FLOOR, 0.02, "zemin yüksekliği");
+near(room.height, scene.cfg.H, 0.04, "tavan yüksekliği");
 assert(room.ceilingDetected, "tavan bulunamadı");
-near(room.measuredFloorArea, W * L, 0.12 * W * L, "zemin alanı");
+near(((room.angle - scene.cfg.ROT) % (Math.PI / 2) + Math.PI / 2) % (Math.PI / 2) > Math.PI / 4 ? ((room.angle - scene.cfg.ROT) % (Math.PI / 2) + Math.PI / 2) % (Math.PI / 2) - Math.PI / 2 : ((room.angle - scene.cfg.ROT) % (Math.PI / 2) + Math.PI / 2) % (Math.PI / 2), 0, 0.01, "oda yönü (rad)");
+assert.strictEqual(room.walls.length, 6, "L oda 6 duvarlı olmalı");
+near(room.area, scene.expected.area, 0.35, "taban alanı (m²)");
+near(room.perimeter, scene.expected.perimeter + 0 /* L'nin çevresi = dikdörtgeninki */, 0.2, "çevre (m)");
+const lens = room.walls.map((w) => w.length).sort((a, b) => b - a);
+[5.0, 4.0, 3.2, 2.6, 1.8, 1.4].forEach((L, i) => near(lens[i], L, 0.06, `duvar ${i + 1}`));
+const door = room.walls.flatMap((w) => w.openings).filter((o) => o.kind === "açıklık");
+assert(door.length >= 1, "kapı açıklığı bulunamadı");
+near(Math.max(...door.map((o) => o.width)), 0.9, 0.15, "kapı genişliği");
 
-// PLY gidiş-dönüş
-const buf = C.writePLY(cloud, "RoomScan 3D test");
+// 4) PLY gidiş-dönüş (mesh + normaller)
+const buf = C.writePLY(mesh, "RoomScan 3D\nreport {}");
 const back = C.parsePLY(buf);
-assert.strictEqual(back.count, cloud.count);
-for (let i = 0; i < cloud.count * 3; i += 997) { assert(Math.abs(back.pos[i] - cloud.pos[i]) < 1e-6); assert.strictEqual(back.col[i], cloud.col[i]); }
-assert.deepStrictEqual(back.comments, ["RoomScan 3D test"]);
-// ASCII PLY
-const ascii = new TextEncoder().encode("ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n1 2 3\n4 5 6\n").buffer;
-const a = C.parsePLY(ascii);
-assert.deepStrictEqual(Array.from(a.pos), [1, 2, 3, 4, 5, 6]);
+assert.strictEqual(back.vcount, mesh.vcount); assert.strictEqual(back.tcount, mesh.tcount);
+for (let i = 0; i < mesh.idx.length; i += 9973) assert.strictEqual(back.idx[i], mesh.idx[i]);
+assert(back.nor && Math.abs(back.nor[30] - mesh.nor[30]) < 1e-6);
+const room2 = C.analyzeMesh(back, { trajectory: traj, voxel: vol.voxel });
+near(room2.area, room.area, 1e-6, "PLY'den yeniden analiz");
+// Yol bilgisi olmadan da çalışmalı (en açık hücreden tohum)
+const room3 = C.analyzeMesh(back, { voxel: vol.voxel });
+near(room3.area, scene.expected.area, 0.4, "yol bilgisi olmadan alan");
+// ASCII PLY + yüzler
+const a = C.parsePLY(new TextEncoder().encode("ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n").buffer);
+assert.deepStrictEqual(Array.from(a.idx), [0, 1, 2, 0, 2, 3]);
+assert(C.writeOBJ(mesh).split("\n").filter((l) => l.startsWith("f ")).length === mesh.tcount);
+const svg = C.floorPlanSVG(room, "test");
+assert(svg.startsWith("<svg") && svg.includes("m²"));
+require("fs").mkdirSync(__dirname + "/../test-output", { recursive: true });
+require("fs").writeFileSync(__dirname + "/../test-output/plan.svg", svg);
 
-const plan = C.floorPlanGrid(cloud, room);
-assert(plan && plan.W > 50 && plan.H > 50, "kat planı");
-console.log("TÜM TESTLER GEÇTİ");
+// 5) Sağlamlık: farklı açı + 3× gürültü; tavanı hiç taranmamış tarama
+function run(cfg, pitches, voxel) {
+  const sc = makeScene(cfg), v = new C.TSDFVolume({ voxel: voxel || 0.04, maxDepth: 5 });
+  for (const pose of scanPath(sc, 20, pitches)) {
+    const { data, M, P } = renderDepth(sc, C, pose, W, H, fovy, aspect, rng);
+    const depth = new Float32Array(W * H); for (let i = 0; i < depth.length; i++) depth[i] = data[i] * 0.001;
+    v.integrate({ depth, W, H, T: T_PORTRAIT, Tinv: T_PORTRAIT_INV, P, M });
+  }
+  return C.analyzeMesh(v.extractMesh(), { trajectory: v.trajectory, voxel: v.voxel });
+}
+{
+  const r = run({ ROT: 1.2, noise: 0.036, holes: 0.2 });
+  console.log("Gürültülü (±%1.8, %20 boşluk), 69°:", r.area.toFixed(2), "m²,", r.walls.length, "duvar, h", r.height.toFixed(3));
+  near(r.area, 17.48, 0.5, "gürültülü alan"); near(r.height, 2.6, 0.06, "gürültülü yükseklik");
+  assert.strictEqual(r.walls.length, 6);
+}
+{
+  const r = run({ ROT: -0.3 }, [-0.45, -0.9]); // hep aşağı eğik: tavan görüş alanına girmez
+  console.log("Tavansız tarama:", r.area.toFixed(2), "m², tavan bulundu:", r.ceilingDetected, "bant:", r.shellBand);
+  assert(!r.ceilingDetected, "tavan taranmadığı halde bulundu");
+  // Tavan bandı yokken 2 m'lik dolap ve dolap–duvar arasındaki dar boşluk duvar sayılır → alan biraz küçük
+  // (uygulama bu durumda "tavanı ve duvarların üstünü tara" uyarısı verir)
+  near(r.area, 16.8, 0.9, "tavansız alan (düşük doğruluk modu)");
+}
+console.log("TÜM ÇEKİRDEK TESTLERİ GEÇTİ");
