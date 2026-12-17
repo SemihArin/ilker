@@ -10,7 +10,10 @@ function makeScene(cfg) {
     box(-1, 7, F - T, F, -1, 8),            // zemin
     box(-1, 7, C, C + T, -1, 8),            // tavan
     box(-T, 5 + T, F, C, -T, 0),            // b=0 duvarı
-    box(5, 5 + T, F, C, -T, 2.6 + T),       // a=5
+    // a=5 duvarı, b∈[0.8,2.0] arasında pencere (denizlik 0.9 m, üst 2.1 m)
+    box(5, 5 + T, F, C, -T, 0.8), box(5, 5 + T, F, C, 2.0, 2.6 + T),
+    box(5, 5 + T, F, F + 0.9, 0.8, 2.0), box(5, 5 + T, F + 2.1, C, 0.8, 2.0),
+    box(8.5, 8.7, F - 1, C + 1, -3, 6),     // pencereden görülen dış yüzey (karşı bina)
     box(3.2, 5 + T, F, C, 2.6, 2.6 + T),    // b=2.6 (çentik)
     box(3.2, 3.2 + T, F, C, 2.6, 4 + T),    // a=3.2 (çentik)
     box(-T, 1.0, F, C, 4, 4 + T),           // b=4, kapının solu
@@ -42,9 +45,10 @@ function makeScene(cfg) {
     }
     return best;
   }
-  // Tarama yolu (oda koordinatlarında): üç durak; her durakta 3 eğimde 360° dönüş
-  const stops = [[1.4, 1.4], [3.6, 1.3], [1.6, 3.0]].map(([a, b]) => toWorld(a, b));
-  return { cfg, raycast, toWorld, toRoom, stops, expected: { area: 17.48, height: cfg.H, perimeter: 2 * (5 + 4), walls: 6 } };
+  // Tarama yolu (oda koordinatlarında): dört durak (sonuncusu kapının ötesindeki 2. oda); her durakta 3 eğimde 360°
+  const stops = [[1.4, 1.4], [3.6, 1.3], [1.6, 3.0], [1.2, 5.3]].map(([a, b]) => toWorld(a, b));
+  // 2. oda: a∈[−0.9, 3.3], b∈[4.12, 6.5] → 4.2 × 2.38 = 9.996 m²
+  return { cfg, raycast, toWorld, toRoom, stops, expected: { area: 17.48, area2: 4.2 * 2.38, height: cfg.H, perimeter: 2 * (5 + 4), walls: 6 } };
 }
 
 // Kamera pozları: [eye, yaw, pitch]

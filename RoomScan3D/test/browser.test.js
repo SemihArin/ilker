@@ -99,12 +99,32 @@ function mockXR(REPEAT) {
   console.log("Ölçüler:", dims); console.log("Duvarlar:", walls);
   const num = (s) => parseFloat(s.replace(/\./g, "").replace(",", "."));
   const near = (a, b, tol, w) => assert(Math.abs(a - b) <= tol, `${w}: ${a} ≠ ${b}`);
-  near(num(dims["Taban alanı"]), 17.48, 0.4, "alan");
+  const totKey = Object.keys(dims).find((k) => k.startsWith("Toplam taban alanı"));
+  assert(totKey && totKey.includes("2 oda"), "iki oda bulunmalı: " + Object.keys(dims));
+  near(num(dims[totKey]), 27.48, 0.6, "toplam alan");
   near(num(dims["Tavan yüksekliği"]), 2.6, 0.05, "yükseklik");
-  near(num(dims["Çevre"]), 18, 0.25, "çevre");
-  assert.strictEqual(walls.length, 6, "6 duvar");
-  assert(walls.some((w) => w.includes("açıklık")), "kapı bulunmalı");
+  assert.strictEqual(dims["Kapı / pencere"], "1 / 1", "1 kapı, 1 pencere");
+  const heads = walls.filter((w) => /^Oda \d/.test(w));
+  assert.strictEqual(heads.length, 2, "iki oda başlığı");
+  near(num(heads[0].match(/· ([\d,]+) m²/)[1]), 17.48, 0.4, "1. oda alanı");
+  near(num(heads[1].match(/· ([\d,]+) m²/)[1]), 10.0, 0.4, "2. oda alanı");
+  assert.strictEqual(walls.filter((w) => w.startsWith("Duvar")).length, 10, "6 + 4 duvar");
+  assert(walls.some((w) => w.includes("kapı")), "kapı bulunmalı");
+  assert(walls.some((w) => w.includes("pencere")), "pencere bulunmalı");
   assert(await page.$("#plan svg"), "kat planı SVG");
+  assert.strictEqual(await page.$$eval("#plan svg polygon", (p) => p.length), 2, "planda iki oda");
+  // Dışa aktarma: DXF ve temiz model indirilebilir
+  for (const [btn, ext, head] of [["#dlDxf", ".dxf", "0\nSECTION"], ["#dlClean", ".obj", "# RoomScan"]]) {
+    const [dl] = await Promise.all([page.waitForEvent("download"), page.click(btn)]);
+    assert(dl.suggestedFilename().endsWith(ext), dl.suggestedFilename());
+    const txt = require("fs").readFileSync(await dl.path(), "utf8");
+    assert(txt.startsWith(head), btn + " içeriği");
+  }
+  // Temiz model görünümü
+  await page.click("#vModel");
+  assert.strictEqual(await page.textContent("#vModel"), "Model: temiz");
+  await page.screenshot({ path: path.join(shots, "result-clean.png") });
+  await page.click("#vModel");
   await page.screenshot({ path: path.join(shots, "result.png"), fullPage: true });
 
   // Kaydet → listede → yeniden aç → aynı ölçüler
@@ -118,7 +138,7 @@ function mockXR(REPEAT) {
   await page.waitForFunction(() => document.querySelector("#resultTitle").textContent.includes("test_salon"));
   await page.waitForTimeout(300);
   const dims2 = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
-  assert.strictEqual(dims2["Taban alanı"], dims["Taban alanı"], "yeniden yüklenen tarama aynı alanı vermeli");
+  assert.strictEqual(dims2[totKey], dims[totKey], "yeniden yüklenen tarama aynı alanı vermeli");
   await page.click("#vTop");
   await page.screenshot({ path: path.join(shots, "result-top.png") });
   await page.click("#vTop"); await page.click("#vReset");

@@ -105,6 +105,7 @@ table.walls td:last-child{color:var(--muted)}
       <button class="btn" id="vTop">Üstten</button>
       <button class="btn" id="vReset">Ortala</button>
       <button class="btn on" id="vOutline">Duvar çizgileri</button>
+      <button class="btn" id="vModel" title="Ham: taranan yüzey · Temiz: düz duvarlar, kapı/pencere boşlukları">Model: ham</button>
       <label class="row" style="padding:0 6px">Tavanı kes <input type="range" id="vClip" min="0" max="1000" value="1000"></label>
     </div>
   </div>
@@ -115,7 +116,7 @@ table.walls td:last-child{color:var(--muted)}
       <div class="body" style="padding-top:0"><table class="walls" id="wallTable"></table><ul class="notes small" id="dimsNote"></ul></div>
     </div>
     <div class="panel">
-      <div class="head">Kat planı <span class="small">mavi: duvar uzunlukları · beyaz boşluk: açıklık · turuncu kesik: görünmeyen</span></div>
+      <div class="head">Kat planı <span class="small">yay: kapı · mavi çift çizgi: pencere · beyaz boşluk: açıklık · turuncu kesik: görünmeyen</span></div>
       <div id="plan"></div>
     </div>
   </div>
@@ -127,6 +128,8 @@ table.walls td:last-child{color:var(--muted)}
       <button class="btn" id="dlPly">PLY</button>
       <button class="btn" id="dlObj">OBJ</button>
       <button class="btn" id="dlSvg">Kat planı SVG</button>
+      <button class="btn" id="dlDxf">Kat planı DXF</button>
+      <button class="btn" id="dlClean">Temiz model OBJ</button>
       <button class="btn" id="dlReport">Rapor JSON</button>
       <button class="btn" id="back">Ana ekran</button>
     </div>
@@ -539,11 +542,13 @@ let viewer = null, current = null;
 
 function openResult(mesh, room, meta) {
   show("#result");
-  current = { mesh, room, meta, date: new Date().toISOString() };
+  current = { mesh, room, meta, date: new Date().toISOString(), raw: mesh, clean: null, showClean: false };
+  if (room && room.ok && mesh.idx) { try { current.clean = C.buildCleanModel(room, mesh, { ceiling: true }); } catch (e) { console.warn(e); } }
+  $("#vModel").disabled = !current.clean; $("#vModel").textContent = "Model: ham"; $("#vModel").classList.remove("on");
   $("#resultTitle").textContent = meta.title || "3D oda modeli";
   $("#viewerInfo").textContent = mesh.idx ? `${mesh.tcount.toLocaleString("tr-TR")} üçgen` : `${mesh.vcount.toLocaleString("tr-TR")} nokta`;
   $("#saveServer").disabled = meta.source === "server";
-  $("#dlObj").disabled = !mesh.idx; $("#dlSvg").disabled = !(room && room.ok);
+  $("#dlObj").disabled = !mesh.idx; $("#dlSvg").disabled = $("#dlDxf").disabled = !(room && room.ok); $("#dlClean").disabled = !current.clean;
   log(meta.source === "server" ? "Sunucudan yüklendi: " + meta.file : meta.ms ? `Mesh ve oda analizi ${Math.round(meta.ms)} ms sürdü.` : "");
   renderDims(room, meta);
   setupViewer(mesh, room);
@@ -559,25 +564,42 @@ function renderDims(room, meta) {
     $("#dims").innerHTML = ""; $("#wallTable").innerHTML = "";
     $("#dimsNote").innerHTML = `<li>${esc(room ? room.reason : "Bu dosya yalnızca nokta bulutu içeriyor; ölçüm için mesh gerekli.")}</li>`; return;
   }
-  const opens = room.walls.reduce((s, w) => s + w.openings.filter((o) => o.kind === "açıklık").length, 0);
+  const rooms = room.rooms && room.rooms.length ? room.rooms : [room];
+  const sum = (f) => rooms.reduce((t, r) => t + f(r), 0);
+  const cnt = room.counts || { doors: sum((r) => r.doors || 0), windows: sum((r) => r.windows || 0), passages: sum((r) => r.passages || 0) };
+  const { doors, windows, passages } = cnt;
+  const multi = rooms.length > 1;
   const items = [
-    [fmt1(room.area) + " m²", "Taban alanı"], [fmtM(room.height), room.ceilingDetected ? "Tavan yüksekliği" : "Yükseklik (tavan yok!)"],
-    [fmtM(room.perimeter), "Çevre"], [fmt1(room.volume) + " m³", "Hacim"],
-    [fmtM(room.length) + " × " + fmtM(room.width).replace(" m", ""), "Dış ölçü (uzun × kısa)"],
-    [fmt1(room.wallArea) + " m²", "Duvar alanı (brüt)"], [String(room.walls.length), "Duvar sayısı"], [String(opens), "Açıklık / kapı"],
+    [fmt1(multi ? room.totalArea : room.area) + " m²", multi ? `Toplam taban alanı (${rooms.length} oda)` : "Taban alanı"],
+    [fmtM(room.height), room.ceilingDetected ? "Tavan yüksekliği" : "Yükseklik (tavan yok!)"],
+    [fmtM(multi ? sum((r) => r.perimeter) : room.perimeter), multi ? "Çevre (tüm odalar)" : "Çevre"],
+    [fmt1(multi ? sum((r) => r.volume) : room.volume) + " m³", "Hacim"],
+    [fmtM(room.length) + " × " + fmtM(room.width).replace(" m", ""), multi ? "1. oda dış ölçü" : "Dış ölçü (uzun × kısa)"],
+    [fmt1(sum((r) => r.netWallArea ?? r.wallArea)) + " m²", "Net duvar alanı (boya)"],
+    [String(sum((r) => r.walls.length)), "Duvar sayısı"],
+    [`${doors} / ${windows}` + (passages ? ` / ${passages}` : ""), passages ? "Kapı / pencere / açıklık" : "Kapı / pencere"],
   ];
-  $("#dims").innerHTML = items.map(([v, k]) => `<div class="metric"><b>${v}</b><small>${k}</small></div>`).join("");
-  $("#wallTable").innerHTML = room.walls.map((w, i) => `<tr><td>Duvar ${i + 1}</td><td><b>${fmtM(w.length)}</b></td><td>${w.openings.map((o) => `${o.kind} ${fmtM(o.width)}`).join(", ") || (w.axisAligned ? "" : "eğik")}</td></tr>`).join("");
+  $("#dims").innerHTML = items.map(([v, k]) => `<div class="metric"><b>${v}</b><small>${esc(k)}</small></div>`).join("");
+  const opTxt = (o) => o.kind === "pencere" ? `pencere ${fmtM(o.width)} (denizlik ${fmtM(o.sill)}, üst ${fmtM(o.head)})` : o.kind === "kapı" ? `kapı ${fmtM(o.width)} × ${fmtM(o.head)}` : `${o.kind} ${fmtM(o.width)}`;
+  let rows = "";
+  rooms.forEach((r, ri) => {
+    if (multi) rows += `<tr><td colspan="3" style="padding-top:10px"><b>${esc(r.name || "Oda " + (ri + 1))}</b> · ${fmt1(r.area)} m² · ${fmtM(r.length)} × ${fmtM(r.width).replace(" m", "")}</td></tr>`;
+    rows += r.walls.map((w, i) => `<tr><td>Duvar ${i + 1}</td><td><b>${fmtM(w.length)}</b></td><td>${w.openings.map(opTxt).join(", ") || (w.axisAligned ? "" : "eğik")}</td></tr>`).join("");
+  });
+  $("#wallTable").innerHTML = rows;
   if (!room.ceilingDetected) notes.push("Tavan taranmadı: yükseklik taranan en yüksek noktaya göre (gerçekten küçük olabilir). Oda sınırı daha alçak bir şeritten bulundu; uzun mobilyalar duvar sayılmış olabilir.");
-  if (room.shellBand !== "üst" && room.ceilingDetected) notes.push("Duvarların üst kısmı az tarandı; oda sınırı daha alçak bir şeritten bulundu.");
-  if (!room.closed) notes.push("Oda sınırı kapanmadı (büyük açıklık ya da taranmamış duvar). Alan, taranan bölgeyle sınırlıdır.");
-  if (room.walls.some((w) => w.openings.some((o) => o.kind === "görünmeyen"))) notes.push("Turuncu kesikli kısımlarda duvar görünmedi (mobilya arkası ya da taranmadı); sınır komşu duvarlardan tamamlandı.");
-  if (room.scannedFloorArea < room.area * 0.6) notes.push(`Zeminin yalnızca ~%${Math.round((100 * room.scannedFloorArea) / room.area)}'i görüldü (mobilya altı normaldir).`);
-  notes.push("Duvar alanı açıklıklar düşülmeden verilmiştir. Ölçüler ARCore derinliğine dayanır; tipik hata %1–3.");
+  else if (room.shellBand === "yüksek") notes.push("Duvarların üst kısmı az tarandı; oda sınırı daha alçak bir şeritten bulundu.");
+  if (room.furnitureFiltered === false) notes.push("Mobilya ayıklaması bu taramada oda sınırını kapatamadı; duvar önündeki uzun mobilyalar duvar sayılmış olabilir.");
+  if (rooms.some((r) => !r.closed)) notes.push("Oda sınırı kapanmadı (büyük açıklık ya da taranmamış duvar). Alan, taranan bölgeyle sınırlıdır.");
+  if (rooms.some((r) => r.walls.some((w) => w.openings.some((o) => o.kind === "görünmeyen")))) notes.push("Turuncu kesikli kısımlarda duvar görünmedi (mobilya arkası ya da taranmadı); sınır komşu duvarlardan tamamlandı.");
+  const seen = sum((r) => r.scannedFloorArea || 0), tot = sum((r) => r.area);
+  if (seen < tot * 0.6) notes.push(`Zeminin yalnızca ~%${Math.round((100 * seen) / tot)}'i görüldü (mobilya altı normaldir).`);
+  if (multi) notes.push("Odalar kapı ve dar geçitlerden ayrıldı. Ortak kapı her iki odanın duvar listesinde görünür.");
+  notes.push("Net duvar alanından kapı ve pencereler düşülmüştür. Ölçüler ARCore derinliğine dayanır; tipik hata %1–3.");
   $("#dimsNote").innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join("");
 }
 
-function setupViewer(mesh, room) {
+function setupViewer(mesh, room, keepView) {
   const canvas = $("#viewer");
   if (!viewer) {
     const gl = canvas.getContext("webgl2", { antialias: true }) || canvas.getContext("webgl", { antialias: true });
@@ -611,6 +633,7 @@ function setupViewer(mesh, room) {
   let varc = 0, nc = 0; for (let i = 0; i < mesh.vcount; i += step, nc++) varc += Math.abs(mesh.col[i * 3] - mesh.col[0]) + Math.abs(mesh.col[i * 3 + 2] - mesh.col[2]);
   V.mode = varc / Math.max(1, nc) < 4 ? 2 : 0;
   updateColorBtn();
+  if (keepView) { updateColorBtn(); drawViewer(); return; }
   V.clip = room && room.ok && room.ceilingDetected ? 0.92 : 1; $("#vClip").value = Math.round(V.clip * 1000);
   resetView(); drawViewer();
 }
@@ -638,19 +661,28 @@ function drawViewer() {
   }
   const room = current.room;
   if (V.outline && room && room.ok) {
-    const L = [], P2 = room.polygon, y0 = room.floorY + 0.01, y1 = Math.min(room.ceilingY, clipY) - 0.01;
-    for (let i = 0; i < P2.length; i++) {
-      const a = P2[i], b = P2[(i + 1) % P2.length];
-      L.push(a[0], y0, a[1], b[0], y0, b[1], a[0], y1, a[1], b[0], y1, b[1], a[0], y0, a[1], a[0], y1, a[1]);
+    const y0 = room.floorY + 0.01, y1 = Math.min(room.ceilingY, clipY) - 0.01, L = [], O = { "kapı": [], "pencere": [], "açıklık": [] };
+    for (const rm of (room.rooms && room.rooms.length ? room.rooms : [room])) {
+      const P2 = rm.polygon;
+      for (let i = 0; i < P2.length; i++) {
+        const a = P2[i], b = P2[(i + 1) % P2.length];
+        L.push(a[0], y0, a[1], b[0], y0, b[1], a[0], y1, a[1], b[0], y1, b[1], a[0], y0, a[1], a[0], y1, a[1]);
+      }
+      for (const wl of rm.walls) {
+        const dx = wl.b[0] - wl.a[0], dz = wl.b[1] - wl.a[1], l = Math.hypot(dx, dz);
+        for (const o of wl.openings) {
+          if (!O[o.kind]) continue;
+          const p = (s, h) => [wl.a[0] + dx * s / l, Math.min(y1, room.floorY + h), wl.a[1] + dz * s / l];
+          const lo = o.kind === "pencere" ? o.sill : 0.01, hi = o.head || 2;
+          O[o.kind].push(...p(o.from, lo), ...p(o.to, lo), ...p(o.from, hi), ...p(o.to, hi), ...p(o.from, lo), ...p(o.from, hi), ...p(o.to, lo), ...p(o.to, hi));
+        }
+      }
     }
     gl.disable(gl.DEPTH_TEST);
     viewer.base.lines(mvp, L, [0.33, 0.85, 1, 1]);
-    const O = [];
-    for (const wl of room.walls) {
-      const dx = wl.b[0] - wl.a[0], dz = wl.b[1] - wl.a[1], l = Math.hypot(dx, dz);
-      for (const o of wl.openings) if (o.kind === "açıklık") O.push(wl.a[0] + dx * o.from / l, y0, wl.a[1] + dz * o.from / l, wl.a[0] + dx * o.to / l, y0, wl.a[1] + dz * o.to / l);
-    }
-    viewer.base.lines(mvp, O, [1, 0.6, 0.2, 1]);
+    viewer.base.lines(mvp, O["kapı"], [1, 0.6, 0.2, 1]);
+    viewer.base.lines(mvp, O["pencere"], [0.45, 0.75, 1, 1]);
+    viewer.base.lines(mvp, O["açıklık"], [1, 1, 1, 1]);
   }
   const ms = current.meta.measures || [];
   if (ms.length) { const L = []; for (const m of ms) L.push(...m.a, ...m.b); gl.disable(gl.DEPTH_TEST); viewer.base.lines(mvp, L, [1, 0.85, 0.2, 1]); }
@@ -687,19 +719,29 @@ $("#vColor").onclick = () => { V.mode = (V.mode + 1) % 3; updateColorBtn(); redr
 $("#vTop").onclick = () => { V.pitch = 1.55; V.yaw = -(current?.room?.angle || 0); redraw(); };
 $("#vReset").onclick = () => { resetView(); redraw(); };
 $("#vOutline").onclick = () => { V.outline = !V.outline; $("#vOutline").classList.toggle("on", V.outline); redraw(); };
+$("#vModel").onclick = () => {
+  if (!current || !current.clean) return;
+  current.showClean = !current.showClean;
+  $("#vModel").textContent = "Model: " + (current.showClean ? "temiz" : "ham"); $("#vModel").classList.toggle("on", current.showClean);
+  setupViewer(current.showClean ? current.clean : current.raw, current.room, true);
+};
 $("#vClip").oninput = (e) => { V.clip = e.target.value / 1000; redraw(); };
 
 /* ---- Dışa aktarma / kayıt ---- */
 function reportOf() {
   const r = current.room, R3 = (v) => Math.round(v * 1000) / 1000;
   return {
-    app: "RoomScan 3D", version: 3, date: current.date, voxel_m: current.meta.voxel, depth_type: current.meta.depthType || null,
+    app: "RoomScan 3D", version: 4, date: current.date, voxel_m: current.meta.voxel, depth_type: current.meta.depthType || null,
     mesh: { vertices: current.mesh.vcount, triangles: current.mesh.tcount || 0 },
     room: r && r.ok ? {
-      area_m2: R3(r.area), perimeter_m: R3(r.perimeter), height_m: R3(r.height), ceiling_detected: r.ceilingDetected, volume_m3: R3(r.volume),
-      wall_area_gross_m2: R3(r.wallArea), bounding_length_m: R3(r.length), bounding_width_m: R3(r.width), closed: r.closed,
+      area_m2: R3(r.area), total_area_m2: R3(r.totalArea ?? r.area), perimeter_m: R3(r.perimeter), height_m: R3(r.height), ceiling_detected: r.ceilingDetected, volume_m3: R3(r.volume),
+      wall_area_gross_m2: R3(r.wallArea), wall_area_net_m2: R3(r.netWallArea ?? r.wallArea), bounding_length_m: R3(r.length), bounding_width_m: R3(r.width), closed: r.closed,
       floor_y: R3(r.floorY), polygon_xz: r.polygon.map(([x, z]) => [R3(x), R3(z)]),
-      walls: r.walls.map((w) => ({ length_m: R3(w.length), openings: w.openings.map((o) => ({ kind: o.kind, width_m: R3(o.width), from_m: R3(o.from) })) })),
+      rooms: (r.rooms || [r]).map((q) => ({
+        name: q.name, area_m2: R3(q.area), perimeter_m: R3(q.perimeter), wall_area_net_m2: R3(q.netWallArea ?? q.wallArea), closed: q.closed,
+        polygon_xz: q.polygon.map(([x, z]) => [R3(x), R3(z)]),
+        walls: q.walls.map((w) => ({ length_m: R3(w.length), a_xz: w.a.map(R3), b_xz: w.b.map(R3), openings: w.openings.map((o) => ({ kind: o.kind, width_m: R3(o.width), from_m: R3(o.from), sill_m: R3(o.sill || 0), head_m: R3(o.head || 0) })) })),
+      })),
     } : null,
     measurements_m: (current.meta.measures || []).map((m) => R3(m.d)),
     coordinate_system: "WebXR local: metre, +Y yukarı (yerçekimine ters)",
@@ -717,6 +759,8 @@ const baseName = () => "oda_" + (($("#scanName").value || "").trim().replace(/[^
 $("#dlPly").onclick = () => download(baseName() + ".ply", plyBuffer(), "application/octet-stream");
 $("#dlObj").onclick = () => download(baseName() + ".obj", C.writeOBJ(current.mesh, "RoomScan 3D · metre, +Y yukarı · köşe renkli (v x y z r g b)"), "text/plain");
 $("#dlSvg").onclick = () => download(baseName() + "_plan.svg", C.floorPlanSVG(current.room, $("#scanName").value || current.meta.title), "image/svg+xml");
+$("#dlDxf").onclick = () => download(baseName() + "_plan.dxf", C.floorPlanDXF(current.room), "application/dxf");
+$("#dlClean").onclick = () => current.clean && download(baseName() + "_temiz.obj", C.writeOBJ(current.clean, "RoomScan 3D temiz model · metre, +Y yukarı · zemin, tavan, duvarlar (kapı/pencere boşluklu)"), "text/plain");
 $("#dlReport").onclick = () => download(baseName() + ".json", JSON.stringify(reportOf(), null, 2), "application/json");
 $("#saveServer").onclick = async () => {
   const btn = $("#saveServer"); btn.disabled = true; log("Sunucuya gönderiliyor…");

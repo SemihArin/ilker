@@ -75,6 +75,7 @@
       this.maxWeight = opts.maxWeight || 40;
       this.minDepth = opts.minDepth || 0.25;
       this.maxDepth = opts.maxDepth || 4;
+      this.edgeFilter = opts.edgeFilter !== false;
       this.blocks = new Map();
       this.frames = 0;
       this.trajectory = []; // [x, z] — odadaki yürüyüş yolu (kat planı tohumları)
@@ -125,6 +126,19 @@
           }
         }
       }
+      // 1b) Kenar (uçan piksel) maskesi: komşusuyla derinlik farkı büyük olan pikseller ön/arka plan
+      // karışımıdır (ToF/stereo sensörlerin hepsinde) → güncellemeye katılmaz.
+      let edge = null;
+      if (this.edgeFilter !== false) {
+        edge = new Uint8Array(W * H);
+        for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+          const i = r * W + c, d = depth[i]; if (!(d > 0)) continue;
+          const lim = 0.04 + 0.03 * d * d;
+          if ((c + 1 < W && depth[i + 1] > 0 && Math.abs(depth[i + 1] - d) > lim) || (r + 1 < H && depth[i + W] > 0 && Math.abs(depth[i + W] - d) > lim)) {
+            edge[i] = 1; if (c + 1 < W) edge[i + 1] = 1; if (r + 1 < H) edge[i + W] = 1;
+          }
+        }
+      }
       // 2) Projektif TSDF güncellemesi: her vokseli derinlik görüntüsüne izdüşür
       const color = f.color, CW = f.CW, CH = f.CH, flip = !!f.colorFlip;
       const colorBand = tr * 0.6;
@@ -147,7 +161,7 @@
           const col = Math.floor(u * W), row = Math.floor(v * H);
           if (col < 0 || col >= W || row < 0 || row >= H) continue;
           const d = depth[row * W + col];
-          if (!(d > minD && d < maxD)) continue;
+          if (!(d > minD && d < maxD) || (edge && edge[row * W + col])) continue;
           const sdf = d - zc;
           if (sdf < -tr) continue; // yüzeyin çok arkası: gözlenmedi
           const val = sdf >= tr ? 1 : sdf / tr;
@@ -448,7 +462,7 @@
     };
     const planesU = planes(uVals, uSign), planesV = planes(vVals, vSign);
 
-    // --- 4) Izgara: duvar engelleri (dikey yüzeyler, mobilya üstü bant) ---
+    // --- 4) Izgaralar ---
     let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
     for (const i of wallIdx) {
       const u = toU(pos[i * 3], pos[i * 3 + 2]), v = toV(pos[i * 3], pos[i * 3 + 2]);
@@ -456,73 +470,102 @@
     }
     const traj = (opts.trajectory || []).map(([x, z]) => [toU(x, z), toV(x, z)]);
     u0 -= 0.6; v0 -= 0.6; u1 += 0.6; v1 += 0.6;
-    const GW = Math.min(1200, Math.ceil((u1 - u0) / cell)), GH = Math.min(1200, Math.ceil((v1 - v0) / cell));
-    // İki bant: orta (zemin+0.3…+1.9 m; açıklık tespiti) ve üst (tavanın 10–55 cm altı; iç bölge).
-    // Duvarlar tavana kadar uzanır; dolap/kapı/mobilya genelde uzanmaz → üst bant odanın gerçek kabuğudur.
-    // Üç bant: orta (zemin+0.3…+1.9 m; açıklık tespiti), yüksek (zemin+1.1…+2.0 m; alçak mobilyanın üstü)
-    // ve üst (tavanın 10–55 cm altı). Duvarlar tavana kadar uzanır; dolap/kapı/mobilya genelde uzanmaz →
-    // üst bant odanın gerçek kabuğudur. Tavan taranmadıysa yüksek bant kullanılır.
-    const obst = new Uint16Array(GW * GH), obstHigh = new Uint16Array(GW * GH), obstUp = new Uint16Array(GW * GH);
+    const GW = Math.min(1600, Math.ceil((u1 - u0) / cell)), GH = Math.min(1600, Math.ceil((v1 - v0) / cell));
+    const NG = GW * GH;
+    const cellOf = (u, v) => { const gx = Math.floor((u - u0) / cell), gy = Math.floor((v - v0) / cell); return gx >= 0 && gx < GW && gy >= 0 && gy < GH ? gy * GW + gx : -1; };
+    // Dikey yüzey profili: hücre başına 32 yükseklik kutusunun bit maskesi (zeminden tavana)
+    const HB = Math.max(0.08, (ceilingY - floorY) / 32);
+    const hbin = (h) => Math.max(0, Math.min(31, Math.floor(h / HB)));
+    const bits = (h0, h1) => { let m = 0; for (let k = hbin(h0); k <= hbin(h1); k++) m |= 1 << k; return m >>> 0; };
+    const hmask = new Uint32Array(NG);
+    // Üç bant: orta (zemin+0.3…+1.9 m; ötesi kanıtı), yüksek (zemin+1.1…+2.0; alçak mobilyanın üstü) ve
+    // üst (tavanın 10–55 cm altı). Duvarlar tavana kadar uzanır; dolap/kapı/mobilya genelde uzanmaz →
+    // üst bant odanın gerçek kabuğudur (RoomPlan'ın Z-dilimlerine benzer). Tavan yoksa yüksek bant.
+    const obst = new Uint16Array(NG), obstHigh = new Uint16Array(NG), obstUp = new Uint16Array(NG);
     const midLo = floorY + 0.3, midHi = Math.min(floorY + 1.9, ceilingY - 0.15);
     const hiLo = floorY + 1.1, hiHi = Math.min(floorY + 2.0, ceilingY - 0.1);
     const upLo = ceilingY - 0.55, upHi = ceilingY - 0.1;
     let nHigh = 0, nUp = 0;
     for (let i = 0; i < n; i++) {
       const y = pos[i * 3 + 1];
-      if (Math.abs(nor[i * 3 + 1]) > 0.5) continue;
-      const inMid = y > midLo && y < midHi, inHigh = y > hiLo && y < hiHi, inUp = ceilingDetected && y > upLo && y < upHi;
-      if (!inMid && !inHigh && !inUp) continue;
-      const gx = Math.floor((toU(pos[i * 3], pos[i * 3 + 2]) - u0) / cell), gy = Math.floor((toV(pos[i * 3], pos[i * 3 + 2]) - v0) / cell);
-      if (gx < 0 || gx >= GW || gy < 0 || gy >= GH) continue;
-      const k = gy * GW + gx;
-      if (inMid && obst[k] < 65535) obst[k]++;
-      if (inHigh && obstHigh[k] < 65535) { obstHigh[k]++; nHigh++; }
-      if (inUp && obstUp[k] < 65535) { obstUp[k]++; nUp++; }
+      if (Math.abs(nor[i * 3 + 1]) > 0.5 || y < floorY + 0.05 || y > ceilingY - 0.03) continue;
+      const k = cellOf(toU(pos[i * 3], pos[i * 3 + 2]), toV(pos[i * 3], pos[i * 3 + 2]));
+      if (k < 0) continue;
+      hmask[k] |= 1 << hbin(y - floorY);
+      if (y > midLo && y < midHi && obst[k] < 65535) obst[k]++;
+      if (y > hiLo && y < hiHi && obstHigh[k] < 65535) { obstHigh[k]++; nHigh++; }
+      if (ceilingDetected && y > upLo && y < upHi && obstUp[k] < 65535) { obstUp[k]++; nUp++; }
     }
-    // Üst bant yeterince taranmışsa onu, değilse yüksek bandı kullan
     const useUp = nUp > 0.3 * nHigh * ((upHi - upLo) / Math.max(0.1, hiHi - hiLo));
-    const shell = useUp ? obstUp : obstHigh;
-    const isObst = new Uint8Array(GW * GH);
-    for (let k = 0; k < GW * GH; k++) isObst[k] = shell[k] >= 2 ? 1 : 0;
-
+    // Kabuk = üst bant ∪ yüksek bant. Gerçek sensörde tavana yakın duvar az görülür (üst bant delikli);
+    // yüksek bantta ise pencere ve kapı delik bırakır, üst bant (lento, pencere üstü) onları kapatır.
+    // Mobilya ayıklama: hücredeki dikey yüzeyin tepesi, duvarların görünen tepesinden belirgin alçaksa
+    // (bölme, raf, monitör, dolap) ve üst bantta görünmüyorsa duvar değildir.
+    const ctop = new Float32Array(NG);
+    for (let k = 0; k < NG; k++) if (hmask[k]) ctop[k] = (31 - Math.clz32(hmask[k]) + 1) * HB;
+    // Odanın iç merkezi (yürüyüş yolu, yoksa zemin) — "arka" yönü buradan dışarı doğrudur
+    let mcu = 0, mcv = 0, mcn = 0;
+    for (const [u, v] of traj) { mcu += u; mcv += v; mcn++; }
+    if (!mcn) for (let i = 0; i < n; i += 7) if (nor[i * 3 + 1] > 0.85 && Math.abs(pos[i * 3 + 1] - floorY) < 0.05) { mcu += toU(pos[i * 3], pos[i * 3 + 2]); mcv += toV(pos[i * 3], pos[i * 3 + 2]); mcn++; }
+    if (mcn) { mcu /= mcn; mcv /= mcn; }
+    const shellFull = new Uint8Array(NG), shellTall = new Uint8Array(NG);
+    let wallTop = 0, removed = 0;
+    for (let k = 0; k < NG; k++) if (obstUp[k] >= 2 || obstHigh[k] >= 2 || obst[k] >= 3) { shellFull[k] = shellTall[k] = 1; wallTop = Math.max(wallTop, ctop[k]); }
+    if (mcn) for (let k = 0; k < NG; k++) {
+      if (!shellFull[k] || obstUp[k] >= 2) continue;
+      const gx = k % GW, gy = (k - gx) / GW, cu = u0 + (gx + 0.5) * cell, cv = v0 + (gy + 0.5) * cell;
+      let du = cu - mcu, dv = cv - mcv; const L = Math.hypot(du, dv); if (L < 0.3) continue; du /= L; dv /= L;
+      for (let s2 = 0.1; s2 <= 2.5; s2 += cell) {
+        const j = cellOf(cu + du * s2, cv + dv * s2);
+        if (j >= 0 && shellFull[j] && ctop[j] >= ctop[k] + 0.25) { shellTall[k] = 0; removed++; break; }
+      }
+    }
+    if (opts.debug) opts.debug.grids = { GW, GH, isObst: shellTall, hmask, HB, obstUp, obstHigh, nUp, nHigh, useUp, wallTop };
     // Engellere uzaklık (8-komşu chamfer, hücre cinsinden)
-    const dist = new Float32Array(GW * GH);
-    for (let k = 0; k < GW * GH; k++) dist[k] = isObst[k] ? 0 : 1e9;
-    const D1 = 1, D2 = Math.SQRT2;
+    const distOf = (isObst) => {
+    const dist = new Float32Array(NG);
+    for (let k = 0; k < NG; k++) dist[k] = isObst[k] ? 0 : 1e9;
     for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
       const k = y * GW + x; let d = dist[k];
-      if (x > 0) d = Math.min(d, dist[k - 1] + D1);
-      if (y > 0) { d = Math.min(d, dist[k - GW] + D1); if (x > 0) d = Math.min(d, dist[k - GW - 1] + D2); if (x < GW - 1) d = Math.min(d, dist[k - GW + 1] + D2); }
+      if (x > 0) d = Math.min(d, dist[k - 1] + 1);
+      if (y > 0) { d = Math.min(d, dist[k - GW] + 1); if (x > 0) d = Math.min(d, dist[k - GW - 1] + Math.SQRT2); if (x < GW - 1) d = Math.min(d, dist[k - GW + 1] + Math.SQRT2); }
       dist[k] = d;
     }
     for (let y = GH - 1; y >= 0; y--) for (let x = GW - 1; x >= 0; x--) {
       const k = y * GW + x; let d = dist[k];
-      if (x < GW - 1) d = Math.min(d, dist[k + 1] + D1);
-      if (y < GH - 1) { d = Math.min(d, dist[k + GW] + D1); if (x < GW - 1) d = Math.min(d, dist[k + GW + 1] + D2); if (x > 0) d = Math.min(d, dist[k + GW - 1] + D2); }
+      if (x < GW - 1) d = Math.min(d, dist[k + 1] + 1);
+      if (y < GH - 1) { d = Math.min(d, dist[k + GW] + 1); if (x < GW - 1) d = Math.min(d, dist[k + GW + 1] + Math.SQRT2); if (x > 0) d = Math.min(d, dist[k + GW - 1] + Math.SQRT2); }
       dist[k] = d;
     }
+    return dist;
+    };
+    const distTall = distOf(shellTall);
+    let dist = distTall, distFull = null;
 
-    // --- 5) İç bölge: engeller R kadar şişirilir (kapı/boşlukları kapatır), yürüyüş yolundan doldurulur ---
-    let R = (opts.doorClose || 0.6) / cell; // 2R ≈ 1.2 m’ye kadar açıklık (kapı) kapanır; dar odalarda küçülür
-    const cellOf = (u, v) => { const gx = Math.floor((u - u0) / cell), gy = Math.floor((v - v0) / cell); return gx >= 0 && gx < GW && gy >= 0 && gy < GH ? gy * GW + gx : -1; };
-    // Tohumlar: yürüyüş yolu ve zemin görülen hücreler. Serbest bölgenin bileşenleri etiketlenir;
-    // en çok yol noktası (yoksa en çok zemin) içeren ve ızgara kenarına değmeyen bileşen oda kabul edilir.
-    const trajHits = new Uint32Array(GW * GH), floorHits = new Uint32Array(GW * GH);
+    // --- 5) Odalar: engeller R kadar şişirilir (kapıları kapatır) → serbest bölgenin her bileşeni bir oda adayı ---
+    const trajHits = new Uint32Array(NG), floorHits = new Uint32Array(NG);
     for (const [u, v] of traj) { const k = cellOf(u, v); if (k >= 0) trajHits[k]++; }
     for (let i = 0; i < n; i++) if (nor[i * 3 + 1] > 0.85 && Math.abs(pos[i * 3 + 1] - floorY) < 0.05) {
       const k = cellOf(toU(pos[i * 3], pos[i * 3 + 2]), toV(pos[i * 3], pos[i * 3 + 2])); if (k >= 0) floorHits[k]++;
     }
-    let core, seedsUsed = 0;
-    for (let attempt = 0; attempt < 3 && !seedsUsed; attempt++, R *= 0.7) {
-      const label = new Int32Array(GW * GH).fill(-1);
-      let best = -1, bestScore = 0;
-      for (let k0 = 0; k0 < GW * GH; k0++) {
+    // Kapatma yarıçapı: 2R'ye kadar boşluklar (kapı) kapanır. Tavan bandı yoksa pencereler de bantta
+    // delik bırakır → daha büyük yarıçap. Dar odalarda kademeli küçülür.
+    // Kapatma yarıçapı: 2R'ye kadar boşluklar (kapı) kapanır. Oda kapanmazsa (kabukta delik) yarıçap büyür.
+    const R0 = (opts.doorClose || 0.6) / cell;
+    const radii = [R0, R0 * 1.2, R0 * 1.4, R0 * 1.8, R0 * 0.7, R0 * 0.5];
+    let R = R0, comps = [], fallback = null, furnitureFiltered = true;
+    for (let attempt = 0; attempt < radii.length * 2 && !comps.length; attempt++) {
+      R = radii[attempt % radii.length];
+      if (attempt === radii.length) { distFull = distOf(shellFull); dist = distFull; furnitureFiltered = false; }
+      const label = new Int32Array(NG).fill(-1);
+      const cand = [];
+      for (let k0 = 0; k0 < NG; k0++) {
         if (label[k0] >= 0 || !(dist[k0] > R) || dist[k0] >= 1e8 || !(trajHits[k0] || floorHits[k0])) continue;
-        let t = 0, f = 0, border = false;
+        let t = 0, f = 0, size = 0, border = false;
         const stack = [k0]; label[k0] = k0;
         while (stack.length) {
           const k = stack.pop(), x = k % GW, y = (k - x) / GW;
-          t += trajHits[k]; f += floorHits[k];
+          t += trajHits[k]; f += floorHits[k]; size++;
           if (x === 0 || y === 0 || x === GW - 1 || y === GH - 1) border = true;
           for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
             const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= GW || Y >= GH) continue;
@@ -530,104 +573,168 @@
             label[j] = k0; stack.push(j);
           }
         }
-        const score = (t * 1e6 + f) * (border ? 0.01 : 1);
-        if (score > bestScore) { bestScore = score; best = k0; }
+        cand.push({ id: k0, t, f, size, border });
       }
-      if (best >= 0) {
-        core = new Uint8Array(GW * GH);
-        for (let k = 0; k < GW * GH; k++) if (label[k] === best) core[k] = 1;
-        seedsUsed = 1;
-        break;
+      // Oda: yürüyüş yolu geçen ya da zemini belirgin görülen, kapalı (ızgara kenarına değmeyen) bileşenler
+      const floorMin = 1.0 * perM2; // ≥ ~1 m² görülmüş zemin
+      let rooms = cand.filter((c) => !c.border && c.size * cell * cell > 0.2 && (c.t > 0 || c.f > floorMin));
+      const mk = (c) => { const core = new Uint8Array(NG); for (let k = 0; k < NG; k++) if (label[k] === c.id) core[k] = 1; return Object.assign(c, { core, R }); };
+      if (!rooms.length && !fallback) { // kapanmayan oda: en iyi aday (yol öncelikli) — son çare
+        const best = cand.sort((p, q) => (q.t * 1e6 + q.f) - (p.t * 1e6 + p.f))[0];
+        if (best) fallback = Object.assign(mk(best), { dist, furnitureFiltered });
       }
+      comps = rooms.map(mk);
     }
-    if (!seedsUsed) return { ok: false, reason: "Oda iç alanı bulunamadı. Duvarları daha bütün tara." };
-    // Mobilya delikleri: dışarıdan erişilemeyen hücreler de iç bölgedir
-    const outside = new Uint8Array(GW * GH), st = [];
-    for (let x = 0; x < GW; x++) for (const y of [0, GH - 1]) { const k = y * GW + x; if (!core[k] && !outside[k]) { outside[k] = 1; st.push(k); } }
-    for (let y = 0; y < GH; y++) for (const x of [0, GW - 1]) { const k = y * GW + x; if (!core[k] && !outside[k]) { outside[k] = 1; st.push(k); } }
-    while (st.length) {
-      const k = st.pop(), x = k % GW, y = (k - x) / GW;
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= GW || Y >= GH) continue;
-        const j = Y * GW + X; if (core[j] || outside[j]) continue; outside[j] = 1; st.push(j);
-      }
-    }
-    let touchesBorder = false;
-    for (let k = 0; k < GW * GH; k++) {
-      if (!outside[k]) core[k] = 1;
-      if (core[k]) { const x = k % GW, y = (k - x) / GW; if (x === 0 || y === 0 || x === GW - 1 || y === GH - 1) touchesBorder = true; }
-    }
+    if (!comps.length && fallback) { comps = [fallback]; R = fallback.R; dist = fallback.dist; furnitureFiltered = fallback.furnitureFiltered; }
+    if (!comps.length) return { ok: false, reason: "Oda iç alanı bulunamadı. Duvarları daha bütün tara." };
 
-    // --- 6) Kontur → sadeleştir → eksenlere oturt → R kadar dışa kaydır → duvar düzlemine yapıştır ---
-    let loop = traceOuter(core, GW, GH);
-    if (!loop || loop.length < 4) return { ok: false, reason: "Oda sınırı çıkarılamadı." };
-    loop = loop.map(([x, y]) => [u0 + x * cell, v0 + y * cell]);
-    let poly = simplifyClosed(loop, 0.07);
+    // --- 6–7) Her oda: kontur → duvar çizgileri → poligon → duvarlar ve açıklıklar ---
     const offset = R * cell + cell * 0.5;
-    const lines = buildWallLines(poly, offset, planesU, planesV, opts.snap ?? 0.18);
-    const polyUV = cleanPolygon(linesToPolygon(lines), 0.2);
-    if (polyUV.length < 3) return { ok: false, reason: "Oda poligonu oluşturulamadı." };
-
-    // --- 7) Duvarlar, açıklıklar ---
-    const support = (u, v) => { // çizgi üzerinde duvar noktası var mı? (±10 cm)
-      const gx = Math.floor((u - u0) / cell), gy = Math.floor((v - v0) / cell);
+    const supportMask = (u, v) => {
+      const gx = Math.floor((u - u0) / cell), gy = Math.floor((v - v0) / cell); let m = 0;
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const X = gx + dx, Y = gy + dy; if (X >= 0 && Y >= 0 && X < GW && Y < GH && obst[Y * GW + X] >= 1) return true;
+        const X = gx + dx, Y = gy + dy; if (X >= 0 && Y >= 0 && X < GW && Y < GH) m |= hmask[Y * GW + X];
       }
-      return false;
+      return m >>> 0;
     };
-    const beyond = (u, v, ou, ov) => { // duvar çizgisinin dışında (0.3–3 m) yüzey görüldü mü?
+    const beyond = (u, v, ou, ov) => { // duvar hattının ötesinde (0.3–4 m) yüzey görüldü mü?
       for (let s = 0.3; s < 4; s += cell) { const k = cellOf(u + ou * s, v + ov * s); if (k >= 0 && obst[k] >= 1) return true; }
       return false;
     };
-    const walls = [];
-    let area = 0, perimeter = 0;
-    for (let i = 0; i < polyUV.length; i++) {
-      const a = polyUV[i], b = polyUV[(i + 1) % polyUV.length];
-      area += a[0] * b[1] - b[0] * a[1];
-      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      perimeter += len;
-      const du = (b[0] - a[0]) / len, dv = (b[1] - a[1]) / len, ou = dv, ov = -du; // dış normal (CCW)
-      const openings = [];
-      let runStart = -1, runSeen = false;
-      const step = 0.05;
-      for (let s = 0.1; s <= len - 0.1 + 1e-9; s += step) {
-        const u = a[0] + du * s, v = a[1] + dv * s;
-        const has = support(u, v);
-        if (!has) { if (runStart < 0) { runStart = s; runSeen = false; } if (beyond(u, v, ou, ov)) runSeen = true; }
-        if ((has || s + step > len - 0.1) && runStart >= 0) {
-          const end = has ? s : s + step;
-          // destek penceresi (±1 hücre) boşluğu her yandan yarım hücre kadar daraltır
-          const f0 = Math.max(0, runStart - cell), f1 = Math.min(len, end + cell);
-          if (f1 - f0 >= 0.5) openings.push({ from: f0, to: f1, width: f1 - f0, kind: runSeen ? "açıklık" : "görünmeyen" });
-          runStart = -1;
+    const H = ceilingY - floorY;
+    const MID = bits(1.0, Math.min(1.6, H - 0.2)), LOW = bits(0.2, 0.75), TOP = H > 2.25 ? bits(2.1, H - 0.08) : 0;
+    const popc = (x) => { x >>>= 0; let c = 0; while (x) { x &= x - 1; c++; } return c; };
+    const nMid = popc(MID);
+    const fcellsAll = new Set();
+    for (let i = 0; i < n; i++) if (nor[i * 3 + 1] > 0.85 && Math.abs(pos[i * 3 + 1] - floorY) < 0.04) fcellsAll.add(cellOf(toU(pos[i * 3], pos[i * 3 + 2]), toV(pos[i * 3], pos[i * 3 + 2])));
+
+    const roomsOut = [];
+    for (const comp of comps) {
+      const core = comp.core;
+      // mobilya delikleri: dışarıdan erişilemeyen hücreler de bu odaya aittir
+      const outside = new Uint8Array(NG), st = [];
+      const seedOut = (k) => { if (!core[k] && !outside[k]) { outside[k] = 1; st.push(k); } };
+      for (let x = 0; x < GW; x++) { seedOut(x); seedOut((GH - 1) * GW + x); }
+      for (let y = 0; y < GH; y++) { seedOut(y * GW); seedOut(y * GW + GW - 1); }
+      while (st.length) {
+        const k = st.pop(), x = k % GW, y = (k - x) / GW;
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= GW || Y >= GH) continue;
+          const j = Y * GW + X; if (core[j] || outside[j]) continue; outside[j] = 1; st.push(j);
         }
       }
-      walls.push({
-        a: [toX(a[0], a[1]), toZ(a[0], a[1])], b: [toX(b[0], b[1]), toZ(b[0], b[1])], length: len,
-        axisAligned: Math.abs(du) < 1e-6 || Math.abs(dv) < 1e-6, openings,
+      for (let k = 0; k < NG; k++) if (!outside[k]) core[k] = 1;
+      let loop = traceOuter(core, GW, GH);
+      if (!loop || loop.length < 4) continue;
+      loop = loop.map(([x, y]) => [u0 + x * cell, v0 + y * cell]);
+      const lines = buildWallLines(simplifyClosed(loop, 0.07), offset, planesU, planesV, opts.snap ?? 0.18);
+      let polyUV = cleanPolygon(linesToPolygon(lines), 0.2);
+      if (polyUV.length < 3) continue;
+      polyUV = bridgeNotches(polyUV, (u, v) => supportMask(u, v) !== 0, cell);
+      if (polyUV.length < 3) continue;
+      // Yarık temizliği: kaydırılan duvar çizgileri ince bir engelin iki yanında üst üste binebilir →
+      // poligonu ızgaraya bas, küçük kapama (r≈15 cm) uygula; alan belirgin değişirse duvarları yeniden kur.
+      {
+        const fine = rasterPolygon(polyUV, u0, v0, cell, GW, GH);
+        const closed = morphClose(fine, GW, GH, Math.max(2, Math.round(0.15 / cell)));
+        let a0 = 0, a1 = 0; for (let k = 0; k < NG; k++) { a0 += fine[k]; a1 += closed[k]; }
+        if ((a1 - a0) * cell * cell > 0.08) {
+          let lp = traceOuter(closed, GW, GH);
+          if (lp && lp.length >= 4) {
+            lp = lp.map(([x, y]) => [u0 + x * cell, v0 + y * cell]);
+            const p2 = cleanPolygon(linesToPolygon(buildWallLines(simplifyClosed(lp, 0.07), 0, planesU, planesV, opts.snap ?? 0.18)), 0.2);
+            if (p2.length >= 3) polyUV = bridgeNotches(p2, (u, v) => supportMask(u, v) !== 0, cell);
+          }
+        }
+      }
+
+      const walls = [];
+      let area = 0, perimeter = 0;
+      for (let i = 0; i < polyUV.length; i++) {
+        const a = polyUV[i], b = polyUV[(i + 1) % polyUV.length];
+        area += a[0] * b[1] - b[0] * a[1];
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        perimeter += len;
+        const du = (b[0] - a[0]) / len, dv = (b[1] - a[1]) / len, ou = dv, ov = -du; // dış normal (CCW)
+        // Duvar hattı boyunca 5 cm'de bir dikey profil: duvar / denizlik(pencere) / zeminden açık
+        const step = 0.05, samples = [];
+        for (let s = step / 2; s < len; s += step) {
+          const u = a[0] + du * s, v = a[1] + dv * s, m = supportMask(u, v);
+          const midFill = popc(m & MID) / Math.max(1, nMid);
+          const state = midFill >= 0.4 ? "wall" : (m & LOW) ? "win" : "open";
+          samples.push({ s, m, state, midFill });
+        }
+        const openings = [];
+        for (let i0 = 0; i0 < samples.length;) {
+          if (samples[i0].state === "wall") { i0++; continue; }
+          let i1 = i0; while (i1 + 1 < samples.length && samples[i1 + 1].state !== "wall") i1++;
+          const run = samples.slice(i0, i1 + 1);
+          // destek penceresi (±1 hücre) boşluğu her yandan ~1 hücre daraltır
+          const from = Math.max(0, run[0].s - step / 2 - cell), to = Math.min(len, run[run.length - 1].s + step / 2 + cell), width = to - from;
+          const nWin = run.filter((x) => x.state === "win").length;
+          const lintel = TOP ? run.filter((x) => x.m & TOP).length / run.length : 0;
+          let seen = false;
+          for (let k = 0; k < run.length && !seen; k += 2) seen = beyond(a[0] + du * run[k].s, a[1] + dv * run[k].s, ou, ov);
+          const hi = (m) => { for (let k = 31; k >= 0; k--) if (m & (1 << k)) return (k + 1) * HB; return 0; };
+          const lo = (m, from) => { for (let k = hbin(from); k < 32; k++) if (m & (1 << k)) return k * HB; return H; };
+          const med = (arr) => { const s2 = arr.slice().sort((p, q) => p - q); return s2[s2.length >> 1]; };
+          const sill = med(run.map((x) => { let top = 0; for (let k = 0; k <= hbin(0.95); k++) if (x.m & (1 << k)) top = (k + 1) * HB; return top; }));
+          const head = med(run.map((x) => lo(x.m, 1.65)));
+          let kind = null;
+          // Pencere: alt denizlik + üst lento (ya da camdan ötesi) + orta bant baştan sona boş. Kısmi
+          // boşluk tarama deliğidir → "görünmeyen" (iddia yerine belirsizlik).
+          const empty = run.filter((x) => x.midFill === 0).length / run.length;
+          if (opts.debug && opts.debug.op) opts.debug.op.push({ nWin, n: run.length, width, lintel, seen, empty, sill, head });
+          if (nWin > run.length * 0.5) {
+            if (width >= 0.5 && (lintel > 0.4 || seen) && empty > 0.8 && head - sill >= 0.6) kind = "pencere";
+            else if (width >= 0.5) kind = "görünmeyen";
+          }
+          else if (width >= 0.5) {
+            // Kapı: üstte lento + içinden ötesi görülüyor. Lento var ama ötesi görünmüyorsa genelde
+            // duvarın önünde uzun bir mobilya (dolap) vardır → "görünmeyen".
+            if (seen && lintel > 0.4 && width <= 1.6) kind = "kapı";
+            else if (seen) kind = "açıklık";
+            else kind = "görünmeyen";
+          }
+          if (kind) openings.push({ from, to, width, kind, sill: kind === "pencere" ? sill : 0, head: kind === "görünmeyen" ? H : Math.min(H, head) });
+          i0 = i1 + 1;
+        }
+        walls.push({ a: [toX(a[0], a[1]), toZ(a[0], a[1])], b: [toX(b[0], b[1]), toZ(b[0], b[1])], aUV: a, bUV: b, length: len, axisAligned: Math.abs(du) < 1e-6 || Math.abs(dv) < 1e-6, openings });
+      }
+      area = Math.abs(area) / 2;
+      if (area < 1) continue;
+      let pu0 = Infinity, pu1 = -Infinity, pv0 = Infinity, pv1 = -Infinity;
+      for (const [u, v] of polyUV) { pu0 = Math.min(pu0, u); pu1 = Math.max(pu1, u); pv0 = Math.min(pv0, v); pv1 = Math.max(pv1, v); }
+      let seenFloor = 0; for (let k = 0; k < NG; k++) if (core[k] && fcellsAll.has(k)) seenFloor++;
+      const count = (kd) => walls.reduce((c, w) => c + w.openings.filter((o) => o.kind === kd).length, 0);
+      roomsOut.push({
+        polygon: polyUV.map(([u, v]) => [toX(u, v), toZ(u, v)]), polygonUV: polyUV, walls,
+        area, perimeter, volume: area * H, wallArea: perimeter * H,
+        netWallArea: perimeter * H - walls.reduce((s2, w) => s2 + w.openings.filter((o) => o.kind !== "görünmeyen").reduce((t, o) => t + o.width * (o.head - o.sill), 0), 0),
+        length: Math.max(pu1 - pu0, pv1 - pv0), width: Math.min(pu1 - pu0, pv1 - pv0),
+        closed: !comp.border, scannedFloorArea: seenFloor * cell * cell, visits: comp.t,
+        doors: count("kapı"), windows: count("pencere"), passages: count("açıklık"),
       });
     }
-    area = Math.abs(area) / 2;
-    let pu0 = Infinity, pu1 = -Infinity, pv0 = Infinity, pv1 = -Infinity;
-    for (const [u, v] of polyUV) { pu0 = Math.min(pu0, u); pu1 = Math.max(pu1, u); pv0 = Math.min(pv0, v); pv1 = Math.max(pv1, v); }
-
-    // Ölçülen zemin: yukarı bakan, zemin katmanındaki köşelerin kapladığı 5 cm hücreler
-    const fcells = new Set();
-    for (let i = 0; i < n; i++) if (nor[i * 3 + 1] > 0.85 && Math.abs(pos[i * 3 + 1] - floorY) < 0.04) fcells.add(Math.floor(pos[i * 3] / 0.05) * 100003 + Math.floor(pos[i * 3 + 2] / 0.05));
-    const openingWidth = walls.reduce((s, w) => s + w.openings.filter((o) => o.kind === "açıklık").reduce((t, o) => t + o.width, 0), 0);
-
-    return {
-      ok: true, floorY, ceilingY, ceilingDetected, height,
-      angle, polygon: polyUV.map(([u, v]) => [toX(u, v), toZ(u, v)]), polygonUV: polyUV, walls,
-      area, perimeter, volume: area * height,
-      wallArea: perimeter * height, // açıklıklar düşülmeden
-      length: Math.max(pu1 - pu0, pv1 - pv0), width: Math.min(pu1 - pu0, pv1 - pv0),
-      closed: !touchesBorder, scannedFloorArea: fcells.size * 0.0025, shellBand: useUp ? "üst" : "yüksek", closeRadius: R * cell,
-      openingWidth,
+    if (!roomsOut.length) return { ok: false, reason: "Oda sınırı çıkarılamadı." };
+    roomsOut.sort((p, q) => q.area - p.area);
+    roomsOut.forEach((r, i) => (r.name = "Oda " + (i + 1)));
+    // Fiziksel açıklık sayısı: iki odanın ortak kapısı bir kez sayılır
+    const uniq = { "kapı": [], "pencere": [], "açıklık": [] };
+    for (const r of roomsOut) for (const w of r.walls) for (const o of w.openings) {
+      if (!uniq[o.kind]) continue;
+      const l = w.length, t = (o.from + o.to) / 2 / l, c = [w.a[0] + (w.b[0] - w.a[0]) * t, w.a[1] + (w.b[1] - w.a[1]) * t];
+      if (!uniq[o.kind].some((q) => Math.hypot(q[0] - c[0], q[1] - c[1]) < 0.35)) uniq[o.kind].push(c);
+    }
+    const counts = { doors: uniq["kapı"].length, windows: uniq["pencere"].length, passages: uniq["açıklık"].length };
+    const main = roomsOut[0];
+    return Object.assign({}, main, {
+      ok: true, floorY, ceilingY, ceilingDetected, height: H, angle,
+      rooms: roomsOut, counts, totalArea: roomsOut.reduce((s2, r) => s2 + r.area, 0),
+      shellBand: useUp ? "üst+yüksek" : "yüksek", closeRadius: R * cell, furnitureFiltered, wallTop,
       planes: { u: planesU.length, v: planesV.length },
-      grid: { GW, GH, cell, u0, v0, obst, shell: isObst, core },
-    };
+      grid: { GW, GH, cell, u0, v0 },
+    });
   }
 
   // İkili ızgaranın dış sınırı (bölge solda, CCW), kafes köşeleri olarak
@@ -823,6 +930,85 @@
   }
 
   // Kısa kenarları (komşuları paralel değilse) komşu doğruların kesişimine indir; doğrusal köşeleri at
+  // Boşluk köprüleme: aynı duvar çizgisi üzerindeki iki köşe arasında kalan içe çentik, kenarları
+  // yüzey desteği taşımıyorsa (kapatma yarıçapının açıklıklarda bıraktığı tümsek ya da ince sızıntı
+  // izi) düz duvara çevrilir. Gerçek çıkıntıların (kolon, baca) yüzeyleri görüldüğü için korunur.
+  function bridgeNotches(P, supported, cell) {
+    let changed = true, guard = 0;
+    while (changed && P.length > 4 && guard++ < 50) {
+      changed = false;
+      let A = 0; for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length]; A += a[0] * b[1] - b[0] * a[1]; }
+      const sgn = A > 0 ? 1 : -1; // CCW (+): iç taraf sol
+      const N = P.length;
+      outer: for (let i = 0; i < N; i++) for (let m = Math.min(6, N - 2); m >= 2; m--) {
+        const a = P[i], b = P[(i + m) % N];
+        const du = b[0] - a[0], dv = b[1] - a[1], L = Math.hypot(du, dv);
+        if (L < 1e-6 || L > 2.8) continue;
+        if (Math.min(Math.abs(du), Math.abs(dv)) > 0.04 * L + 0.01) continue; // eksen hizalı çizgi
+        const tu = du / L, tv = dv / L, iu = -tv * sgn, iv = tu * sgn; // iç normal
+        let maxIn = 0, ok = true, side = 0;
+        for (let k = 1; k < m; k++) {
+          const p = P[(i + k) % N], d = (p[0] - a[0]) * iu + (p[1] - a[1]) * iv, t = (p[0] - a[0]) * tu + (p[1] - a[1]) * tv;
+          if (t < -0.05 || t > L + 0.05) { ok = false; break; }
+          if (Math.abs(d) > 0.02) { const sd = Math.sign(d); if (side && sd !== side) { ok = false; break; } side = sd; }
+          maxIn = Math.max(maxIn, Math.abs(d));
+        }
+        if (!ok || maxIn < 0.03) continue;
+        const narrow = L < 0.3 && maxIn <= 1.6;
+        if (!narrow && maxIn > 0.6) continue;
+        let tot = 0, sup = 0;
+        for (let k = 0; k < m; k++) {
+          const p = P[(i + k) % N], q = P[(i + k + 1) % N], el = Math.hypot(q[0] - p[0], q[1] - p[1]);
+          for (let s = cell / 2; s < el; s += cell) {
+            const f = s / el, u = p[0] + (q[0] - p[0]) * f, v = p[1] + (q[1] - p[1]) * f;
+            // çizginin kendisi değil, çentiğin iç kenarları
+            if (Math.abs((u - a[0]) * iu + (v - a[1]) * iv) < cell) continue;
+            tot++; if (supported(u, v)) sup++;
+          }
+        }
+        if (!narrow && tot && sup / tot > 0.35) continue;
+        const keep = [];
+        for (let k = 0; k < N; k++) { const off = (k - i + N) % N; if (off === 0 || off >= m) keep.push(P[k]); }
+        P = cleanPolygon(keep, 0.05); changed = true; break outer;
+      }
+    }
+    return P;
+  }
+  // Poligonu hücre ızgarasına bas (hücre merkezi içerideyse 1)
+  function rasterPolygon(P, u0, v0, cell, GW, GH) {
+    const g = new Uint8Array(GW * GH);
+    for (let y = 0; y < GH; y++) {
+      const v = v0 + (y + 0.5) * cell, xs = [];
+      for (let i = 0; i < P.length; i++) {
+        const a = P[i], b = P[(i + 1) % P.length];
+        if ((a[1] > v) !== (b[1] > v)) xs.push(a[0] + (v - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+      }
+      xs.sort((p, q) => p - q);
+      for (let j = 0; j + 1 < xs.length; j += 2) {
+        const x0 = Math.max(0, Math.ceil((xs[j] - u0) / cell - 0.5)), x1 = Math.min(GW - 1, Math.floor((xs[j + 1] - u0) / cell - 0.5));
+        for (let x = x0; x <= x1; x++) g[y * GW + x] = 1;
+      }
+    }
+    return g;
+  }
+  // İkili morfolojik kapama (kare yapı elemanı yerine chamfer uzaklığı ile disk)
+  function morphClose(g, GW, GH, r) {
+    const dt = (src, val) => {
+      const d = new Float32Array(GW * GH);
+      for (let k = 0; k < d.length; k++) d[k] = src[k] === val ? 0 : 1e9;
+      for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) { const k = y * GW + x; let m = d[k];
+        if (x > 0) m = Math.min(m, d[k - 1] + 1); if (y > 0) { m = Math.min(m, d[k - GW] + 1); if (x > 0) m = Math.min(m, d[k - GW - 1] + 1.4142); if (x < GW - 1) m = Math.min(m, d[k - GW + 1] + 1.4142); } d[k] = m; }
+      for (let y = GH - 1; y >= 0; y--) for (let x = GW - 1; x >= 0; x--) { const k = y * GW + x; let m = d[k];
+        if (x < GW - 1) m = Math.min(m, d[k + 1] + 1); if (y < GH - 1) { m = Math.min(m, d[k + GW] + 1); if (x < GW - 1) m = Math.min(m, d[k + GW + 1] + 1.4142); if (x > 0) m = Math.min(m, d[k + GW - 1] + 1.4142); } d[k] = m; }
+      return d;
+    };
+    const d1 = dt(g, 1), dil = new Uint8Array(GW * GH);
+    for (let k = 0; k < dil.length; k++) dil[k] = d1[k] <= r ? 1 : 0;
+    const d0 = dt(dil, 0), out = new Uint8Array(GW * GH);
+    for (let k = 0; k < out.length; k++) out[k] = d0[k] > r ? 1 : 0;
+    // ızgara kenarı dışarıdır
+    return out;
+  }
   function cleanPolygon(P, minLen) {
     P = P.slice();
     const isect = (a, b, c, d) => {
@@ -1002,40 +1188,236 @@
     return out.join("\n") + "\n";
   }
 
-  // Ölçülü SVG kat planı (oda hizalı; 1 birim = 1 cm)
-  function floorPlanSVG(room, title) {
-    const P = room.polygonUV;
+  // Planda bir açıklığın sembolü (SVG ve DXF ortak geometri): kapı = boşluk + kanat + 90° yay,
+  // pencere = boşluk + çift ince çizgi, açıklık = boşluk, görünmeyen = kesikli işaret
+  function openingSymbols(a, b, o) {
+    const du = b[0] - a[0], dv = b[1] - a[1], l = Math.hypot(du, dv), tu = du / l, tv = dv / l;
+    const P = (s, n) => [a[0] + tu * s + tv * n, a[1] + tv * s - tu * n]; // n>0: dış taraf (CCW poligon)
+    const out = { gap: [P(o.from, 0), P(o.to, 0)], lines: [], arc: null };
+    if (o.kind === "kapı") {
+      const w = o.to - o.from, hinge = P(o.from, 0), tip = P(o.from, -w);
+      out.lines.push([hinge, tip]);
+      out.arc = { c: hinge, r: w, from: P(o.to, 0), to: tip };
+    } else if (o.kind === "pencere") {
+      out.lines.push([P(o.from, 0.05), P(o.to, 0.05)], [P(o.from, -0.05), P(o.to, -0.05)]);
+    }
+    return out;
+  }
+  // İki odanın ortak açıklığı (aynı kapı her iki odada bulunur) planda bir kez çizilir
+  function isDup(drawn, sy, o) {
+    if (o.kind === "görünmeyen") return false;
+    const c = [(sy.gap[0][0] + sy.gap[1][0]) / 2, (sy.gap[0][1] + sy.gap[1][1]) / 2];
+    if (drawn.some((d) => Math.hypot(d[0] - c[0], d[1] - c[1]) < 0.35)) return true;
+    drawn.push(c); return false;
+  }
+  function roomsOf(r) { return r.rooms && r.rooms.length ? r.rooms : [r]; }
+  function polyCentroid(P) {
+    let A = 0, cx = 0, cy = 0;
+    for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length], c = a[0] * b[1] - b[0] * a[1]; A += c; cx += (a[0] + b[0]) * c; cy += (a[1] + b[1]) * c; }
+    if (Math.abs(A) < 1e-9) return P[0];
+    return [cx / (3 * A), cy / (3 * A)];
+  }
+
+  // Ölçülü SVG kat planı (oda hizalı; 1 m = 100 birim). Tüm odalar, kapı/pencere sembolleri.
+  function floorPlanSVG(res, title) {
+    const rooms = roomsOf(res), Hh = res.height;
     let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
-    for (const [u, v] of P) { u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
-    const pad = 90, s = 100, W = (u1 - u0) * s + pad * 2, H = (v1 - v0) * s + pad * 2 + 40;
+    for (const r of rooms) for (const [u, v] of r.polygonUV) { u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+    const pad = 90, s = 100, W = (u1 - u0) * s + pad * 2, H = (v1 - v0) * s + pad * 2 + 70;
     const X = (u) => ((u - u0) * s + pad).toFixed(1), Y = (v) => ((v - v0) * s + pad).toFixed(1);
     const m = (x) => x.toFixed(2).replace(".", ",") + " m";
+    const esc = (t) => String(t).replace(/[<&>"]/g, "");
     const parts = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W.toFixed(0)} ${H.toFixed(0)}" font-family="sans-serif">`,
-      `<rect width="100%" height="100%" fill="#fff"/>`,
-      `<polygon points="${P.map(([u, v]) => X(u) + "," + Y(v)).join(" ")}" fill="#eef6fb" stroke="#1b2a3a" stroke-width="8" stroke-linejoin="miter"/>`];
-    P.forEach((a, i) => {
-      const b = P[(i + 1) % P.length], w = room.walls[i];
-      const du = b[0] - a[0], dv = b[1] - a[1], l = Math.hypot(du, dv), ou = dv / l, ov = -du / l;
-      for (const o of w.openings) {
-        const s0 = o.from / l, s1 = o.to / l;
-        parts.push(`<line x1="${X(a[0] + du * s0)}" y1="${Y(a[1] + dv * s0)}" x2="${X(a[0] + du * s1)}" y2="${Y(a[1] + dv * s1)}" stroke="${o.kind === "açıklık" ? "#fff" : "#f0a030"}" stroke-width="${o.kind === "açıklık" ? 10 : 6}"${o.kind === "açıklık" ? "" : ' stroke-dasharray="10 8"'}/>`);
-      }
-      const mu = (a[0] + b[0]) / 2 + ou * 0.38, mv = (a[1] + b[1]) / 2 + ov * 0.38;
-      const ang = (Math.atan2(dv, du) * 180) / Math.PI, rot = ang > 90 || ang < -90 ? ang + 180 : ang;
-      parts.push(`<text x="${X(mu)}" y="${Y(mv)}" font-size="26" text-anchor="middle" dominant-baseline="middle" fill="#0b5d80" transform="rotate(${rot.toFixed(1)} ${X(mu)} ${Y(mv)})">${m(w.length)}</text>`);
-    });
-    let cu = 0, cv = 0; for (const [u, v] of P) { cu += u; cv += v; } cu /= P.length; cv /= P.length;
-    parts.push(`<text x="${X(cu)}" y="${Y(cv)}" font-size="34" font-weight="bold" text-anchor="middle" fill="#1b2a3a">${room.area.toFixed(1).replace(".", ",")} m²</text>`);
-    parts.push(`<text x="${X(cu)}" y="${(+Y(cv) + 38).toFixed(1)}" font-size="22" text-anchor="middle" fill="#555">Tavan ${m(room.height)}</text>`);
-    parts.push(`<text x="20" y="${(H - 16).toFixed(0)}" font-size="20" fill="#555">${(title || "RoomScan 3D").replace(/[<&]/g, "")} · ölçek 1 m = 100 birim</text>`);
+      `<rect width="100%" height="100%" fill="#fff"/>`];
+    for (const r of rooms) parts.push(`<polygon points="${r.polygonUV.map(([u, v]) => X(u) + "," + Y(v)).join(" ")}" fill="#eef6fb" stroke="#1b2a3a" stroke-width="8" stroke-linejoin="miter"/>`);
+    const drawn = [];
+    for (const r of rooms) {
+      const P = r.polygonUV;
+      let A2 = 0; for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length]; A2 += a[0] * b[1] - b[0] * a[1]; }
+      const inSign = A2 > 0 ? -1 : 1; // ölçü yazısı oda içine
+      P.forEach((a, i) => {
+        const b = P[(i + 1) % P.length], w = r.walls[i];
+        const du = b[0] - a[0], dv = b[1] - a[1], l = Math.hypot(du, dv), ou = dv / l, ov = -du / l;
+        for (const o of w.openings) {
+          const sy = openingSymbols(a, b, o), [g0, g1] = sy.gap;
+          if (isDup(drawn, sy, o)) { parts.push(`<line x1="${X(g0[0])}" y1="${Y(g0[1])}" x2="${X(g1[0])}" y2="${Y(g1[1])}" stroke="#fff" stroke-width="11"/>`); continue; }
+          if (o.kind === "görünmeyen") { parts.push(`<line x1="${X(g0[0])}" y1="${Y(g0[1])}" x2="${X(g1[0])}" y2="${Y(g1[1])}" stroke="#f0a030" stroke-width="6" stroke-dasharray="10 8"/>`); continue; }
+          parts.push(`<line x1="${X(g0[0])}" y1="${Y(g0[1])}" x2="${X(g1[0])}" y2="${Y(g1[1])}" stroke="#fff" stroke-width="11"/>`);
+          for (const [p, q] of sy.lines) parts.push(`<line x1="${X(p[0])}" y1="${Y(p[1])}" x2="${X(q[0])}" y2="${Y(q[1])}" stroke="${o.kind === "pencere" ? "#2a7fc0" : "#1b2a3a"}" stroke-width="3"/>`);
+          if (sy.arc) {
+            const { r: rr, from: f, to: t } = sy.arc;
+            // yay yönü: kanat ucundan duvardaki karşı noktaya
+            const cross = (t[0] - sy.arc.c[0]) * (f[1] - sy.arc.c[1]) - (t[1] - sy.arc.c[1]) * (f[0] - sy.arc.c[0]);
+            parts.push(`<path d="M ${X(t[0])} ${Y(t[1])} A ${(rr * s).toFixed(1)} ${(rr * s).toFixed(1)} 0 0 ${cross > 0 ? 1 : 0} ${X(f[0])} ${Y(f[1])}" fill="none" stroke="#1b2a3a" stroke-width="2" stroke-dasharray="6 5"/>`);
+          }
+        }
+        const mu = (a[0] + b[0]) / 2 + ou * 0.3 * inSign, mv = (a[1] + b[1]) / 2 + ov * 0.3 * inSign;
+        const ang = (Math.atan2(dv, du) * 180) / Math.PI, rot = ang > 90 || ang < -90 ? ang + 180 : ang;
+        if (l >= 0.4) parts.push(`<text x="${X(mu)}" y="${Y(mv)}" font-size="${l < 1 ? 18 : 24}" text-anchor="middle" dominant-baseline="middle" fill="#0b5d80" transform="rotate(${rot.toFixed(1)} ${X(mu)} ${Y(mv)})">${m(l)}</text>`);
+      });
+      const [cu, cv] = polyCentroid(P);
+      if (rooms.length > 1) parts.push(`<text x="${X(cu)}" y="${(+Y(cv) - 40).toFixed(1)}" font-size="24" text-anchor="middle" fill="#0b5d80">${esc(r.name || "")}</text>`);
+      parts.push(`<text x="${X(cu)}" y="${Y(cv)}" font-size="34" font-weight="bold" text-anchor="middle" fill="#1b2a3a">${r.area.toFixed(1).replace(".", ",")} m²</text>`);
+      parts.push(`<text x="${X(cu)}" y="${(+Y(cv) + 34).toFixed(1)}" font-size="20" text-anchor="middle" fill="#555">Tavan ${m(Hh || r.height || 0)}</text>`);
+    }
+    const tot = rooms.length > 1 ? ` · toplam ${rooms.reduce((t, r) => t + r.area, 0).toFixed(1).replace(".", ",")} m²` : "";
+    parts.push(`<text x="20" y="${(H - 46).toFixed(0)}" font-size="20" fill="#555">${esc(title || "RoomScan 3D")}${tot}</text>`);
+    parts.push(`<text x="20" y="${(H - 18).toFixed(0)}" font-size="16" fill="#777">— kapı (yay)  ═ pencere  ▭ açıklık  ┅ taranmamış · 1 m = 100 birim</text>`);
     parts.push(`<line x1="${(W - 140).toFixed(0)}" y1="${(H - 22).toFixed(0)}" x2="${(W - 40).toFixed(0)}" y2="${(H - 22).toFixed(0)}" stroke="#1b2a3a" stroke-width="6"/><text x="${(W - 90).toFixed(0)}" y="${(H - 32).toFixed(0)}" font-size="18" text-anchor="middle">1 m</text>`);
     parts.push("</svg>");
     return parts.join("\n");
   }
 
+  // DXF (R12, ASCII) kat planı — AutoCAD, LibreCAD, QCAD, FreeCAD açar. Birim: metre.
+  // Katmanlar: DUVAR, KAPI, PENCERE, ACIKLIK, YAZI. Y ekseni SVG ile aynı görünüm için ters çevrilir.
+  function floorPlanDXF(res) {
+    const rooms = roomsOf(res), o = [];
+    const g = (code, val) => o.push(String(code), String(val));
+    const f = (x) => (Math.round(x * 10000) / 10000).toString();
+    const line = (layer, p, q) => { g(0, "LINE"); g(8, layer); g(10, f(p[0])); g(20, f(-p[1])); g(30, 0); g(11, f(q[0])); g(21, f(-q[1])); g(31, 0); };
+    const text = (layer, p, h, t) => { g(0, "TEXT"); g(8, layer); g(10, f(p[0])); g(20, f(-p[1])); g(30, 0); g(40, f(h)); g(1, String(t).replace(/[\r\n]/g, " ")); };
+    g(0, "SECTION"); g(2, "HEADER"); g(9, "$INSUNITS"); g(70, 6); g(0, "ENDSEC");
+    g(0, "SECTION"); g(2, "TABLES"); g(0, "TABLE"); g(2, "LAYER"); g(70, 5);
+    for (const [name, color] of [["DUVAR", 7], ["KAPI", 1], ["PENCERE", 5], ["ACIKLIK", 3], ["YAZI", 8]]) { g(0, "LAYER"); g(2, name); g(70, 0); g(62, color); g(6, "CONTINUOUS"); }
+    g(0, "ENDTAB"); g(0, "ENDSEC");
+    g(0, "SECTION"); g(2, "ENTITIES");
+    const drawn = [];
+    for (const r of rooms) {
+      const P = r.polygonUV;
+      P.forEach((a, i) => {
+        const b = P[(i + 1) % P.length], w = r.walls[i], l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        // duvar parçaları: açıklıkların arası
+        const ops = w.openings.filter((x) => x.kind !== "görünmeyen").slice().sort((p, q) => p.from - q.from);
+        let s0 = 0;
+        const at = (s) => [a[0] + (b[0] - a[0]) * s / l, a[1] + (b[1] - a[1]) * s / l];
+        for (const op of ops) { if (op.from > s0 + 1e-3) line("DUVAR", at(s0), at(op.from)); s0 = Math.max(s0, op.to); }
+        if (l > s0 + 1e-3) line("DUVAR", at(s0), at(l));
+        for (const op of ops) {
+          const sy = openingSymbols(a, b, op), layer = op.kind === "kapı" ? "KAPI" : op.kind === "pencere" ? "PENCERE" : "ACIKLIK";
+          if (isDup(drawn, sy, op)) continue;
+          for (const [p, q] of sy.lines) line(layer, p, q);
+          if (op.kind === "açıklık") line(layer, sy.gap[0], sy.gap[1]);
+          if (sy.arc) {
+            const c = sy.arc.c, ang = (p) => (Math.atan2(-(p[1] - c[1]), p[0] - c[0]) * 180) / Math.PI;
+            let a0 = ang(sy.arc.from), a1 = ang(sy.arc.to);
+            // DXF yayı saat yönünün tersine çizilir: 90°'lik kısa yayı seç
+            if (((a1 - a0 + 360) % 360) > 180) [a0, a1] = [a1, a0];
+            g(0, "ARC"); g(8, layer); g(10, f(c[0])); g(20, f(-c[1])); g(30, 0); g(40, f(sy.arc.r)); g(50, f((a0 + 360) % 360)); g(51, f((a1 + 360) % 360));
+          }
+        }
+        if (l >= 0.4) { const mid = at(l / 2); text("YAZI", mid, 0.12, l.toFixed(2) + " m"); }
+      });
+      const c = polyCentroid(P);
+      text("YAZI", c, 0.22, (r.name ? r.name + " " : "") + r.area.toFixed(2) + " m2");
+    }
+    g(0, "ENDSEC"); g(0, "EOF");
+    return o.join("\n") + "\n";
+  }
+
+  // Kulak kırpma (ear clipping) üçgenleme — basit poligon
+  function triangulate(P) {
+    const n = P.length; if (n < 3) return [];
+    let A = 0; for (let i = 0; i < n; i++) { const a = P[i], b = P[(i + 1) % n]; A += a[0] * b[1] - b[0] * a[1]; }
+    const idx = []; for (let i = 0; i < n; i++) idx.push(A > 0 ? i : n - 1 - i);
+    const tris = [];
+    const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let guard = 0;
+    while (idx.length > 3 && guard++ < 10000) {
+      let cut = false;
+      for (let i = 0; i < idx.length; i++) {
+        const i0 = idx[(i + idx.length - 1) % idx.length], i1 = idx[i], i2 = idx[(i + 1) % idx.length];
+        const a = P[i0], b = P[i1], c = P[i2];
+        if (cross(a, b, c) <= 1e-12) continue;
+        let inside = false;
+        for (const j of idx) {
+          if (j === i0 || j === i1 || j === i2) continue;
+          const p = P[j];
+          if (cross(a, b, p) >= 0 && cross(b, c, p) >= 0 && cross(c, a, p) >= 0) { inside = true; break; }
+        }
+        if (inside) continue;
+        tris.push([i0, i1, i2]); idx.splice(i, 1); cut = true; break;
+      }
+      if (!cut) break; // dejenere: kalanı yelpaze ile kapat
+    }
+    for (let i = 1; i + 1 < idx.length; i++) tris.push([idx[0], idx[i], idx[i + 1]]);
+    return tris;
+  }
+
+  // Temiz parametrik oda modeli: zemin + (isteğe bağlı) tavan + açıklıkları kesilmiş düz duvarlar.
+  // Renkler ham mesh'ten örneklenir (duvar başına ortalama). Çıktı mesh biçimi extractMesh ile aynı.
+  function buildCleanModel(res, raw, opts = {}) {
+    const rooms = roomsOf(res), y0 = res.floorY, y1 = res.ceilingY ?? (res.floorY + res.height), H = y1 - y0;
+    const pos = [], nor = [], col = [], idx = [];
+    // ham mesh'te kamera rengi var mı? (yoksa hepsi siyah/aynı)
+    let hasColor = false;
+    if (raw && raw.col && raw.vcount) {
+      let lit = 0, var0 = 0, n0 = 0; const st = Math.max(1, Math.floor(raw.vcount / 2000));
+      for (let i = 0; i < raw.vcount; i += st, n0++) { const r = raw.col[i * 3], g = raw.col[i * 3 + 1], b = raw.col[i * 3 + 2]; if (r + g + b > 30) lit++; var0 += Math.abs(r - raw.col[0]) + Math.abs(b - raw.col[2]); }
+      hasColor = lit > n0 * 0.5 && var0 / n0 > 4;
+    }
+    const avgColor = (test, fallback) => {
+      if (!hasColor) return fallback;
+      let r = 0, g = 0, b = 0, c = 0;
+      for (let i = 0; i < raw.vcount; i += 3) if (test(raw.pos[i * 3], raw.pos[i * 3 + 1], raw.pos[i * 3 + 2], i)) { r += raw.col[i * 3]; g += raw.col[i * 3 + 1]; b += raw.col[i * 3 + 2]; c++; }
+      return c > 20 ? [r / c, g / c, b / c] : fallback;
+    };
+    const quad = (p0, p1, p2, p3, n, c) => { // p0..p3 dünya, saat yönünün tersi (n tarafından bakınca)
+      const base = pos.length / 3;
+      for (const p of [p0, p1, p2, p3]) { pos.push(p[0], p[1], p[2]); nor.push(n[0], n[1], n[2]); col.push(c[0], c[1], c[2]); }
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+    for (const r of rooms) {
+      const P = r.polygon; // dünya [x, z]
+      const floorC = avgColor((x, y, z, i) => Math.abs(y - y0) < 0.05 && raw.nor[i * 3 + 1] > 0.8, [170, 160, 150]);
+      const ceilC = avgColor((x, y, z, i) => Math.abs(y - y1) < 0.06 && raw.nor[i * 3 + 1] < -0.8, [235, 235, 235]);
+      const tris = triangulate(P);
+      for (const ceil of opts.ceiling ? [false, true] : [false]) {
+        const y = ceil ? y1 : y0, base = pos.length / 3, c = ceil ? ceilC : floorC;
+        for (const [x, z] of P) { pos.push(x, y, z); nor.push(0, ceil ? -1 : 1, 0); col.push(c[0], c[1], c[2]); }
+        for (const [a, b, d] of tris) {
+          // zemin üstten bakınca CCW olmalı (normal +y): xz düzleminde (x, z) → y yukarı için ters sıra
+          if (ceil) idx.push(base + a, base + b, base + d); else idx.push(base + a, base + d, base + b);
+        }
+      }
+      let A = 0; for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length]; A += a[0] * b[1] - b[0] * a[1]; }
+      const sgn = A > 0 ? 1 : -1;
+      r.walls.forEach((w, i) => {
+        const a = P[i], b = P[(i + 1) % P.length], l = Math.hypot(b[0] - a[0], b[1] - a[1]); if (l < 1e-3) return;
+        const tx = (b[0] - a[0]) / l, tz = (b[1] - a[1]) / l;
+        const nx = -tz * sgn, nz = tx * sgn; // iç normal (xz düzleminde sol taraf, A>0 için)
+        const n = [nx, 0, nz];
+        const wc = avgColor((x, y, z, k) => {
+          const s = (x - a[0]) * tx + (z - a[1]) * tz, d = (x - a[0]) * nx + (z - a[1]) * nz;
+          return s > 0 && s < l && Math.abs(d) < 0.08 && y > y0 + 0.3 && y < y1 - 0.2 && Math.abs(raw.nor[k * 3 + 1]) < 0.4;
+        }, [215, 210, 200]);
+        const at = (s, y) => [a[0] + tx * s, y, a[1] + tz * s];
+        // iç taraftan bakınca CCW: alt-sol, üst-sol, üst-sağ, alt-sağ yönü normal tarafına göre
+        const rect = (s0, s1, ya, yb) => {
+          if (s1 - s0 < 1e-3 || yb - ya < 1e-3) return;
+          const p0 = at(s0, ya), p1 = at(s1, ya), p2 = at(s1, yb), p3 = at(s0, yb);
+          // (p1-p0)×(p3-p0) normal yönü: t × y
+          const crossN = [-tz, 0, tx]; // t × ŷ
+          if (crossN[0] * nx + crossN[2] * nz > 0) quad(p0, p1, p2, p3, n, wc); else quad(p0, p3, p2, p1, n, wc);
+        };
+        const ops = w.openings.filter((o) => o.kind !== "görünmeyen").slice().sort((p, q) => p.from - q.from);
+        let s0 = 0;
+        for (const o of ops) {
+          const from = Math.max(s0, o.from), to = Math.min(l, o.to); if (to <= from) continue;
+          rect(s0, from, y0, y1);
+          if (o.sill > 0.02) rect(from, to, y0, y0 + o.sill);
+          if (o.head < H - 0.02) rect(from, to, y0 + o.head, y1);
+          s0 = to;
+        }
+        rect(s0, l, y0, y1);
+      });
+    }
+    const vcount = pos.length / 3;
+    return { pos: new Float32Array(pos), nor: new Float32Array(nor), col: new Uint8Array(col.map((x) => Math.max(0, Math.min(255, Math.round(x))))), idx: new Uint32Array(idx), vcount, tcount: idx.length / 3 };
+  }
+
   return {
     mul4, perspective, lookAt, invertRigid, unprojectToView, transformPoint,
     TSDFVolume, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
-    writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG,
+    writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, triangulate,
   };
 });

@@ -94,9 +94,22 @@ near(room.area, scene.expected.area, 0.35, "taban alanı (m²)");
 near(room.perimeter, scene.expected.perimeter + 0 /* L'nin çevresi = dikdörtgeninki */, 0.2, "çevre (m)");
 const lens = room.walls.map((w) => w.length).sort((a, b) => b - a);
 [5.0, 4.0, 3.2, 2.6, 1.8, 1.4].forEach((L, i) => near(lens[i], L, 0.06, `duvar ${i + 1}`));
-const door = room.walls.flatMap((w) => w.openings).filter((o) => o.kind === "açıklık");
-assert(door.length >= 1, "kapı açıklığı bulunamadı");
-near(Math.max(...door.map((o) => o.width)), 0.9, 0.15, "kapı genişliği");
+const ops = room.walls.flatMap((w) => w.openings);
+const door = ops.filter((o) => o.kind === "kapı"), win = ops.filter((o) => o.kind === "pencere");
+assert.strictEqual(door.length, 1, "kapı bulunamadı: " + JSON.stringify(ops.map((o) => o.kind)));
+near(door[0].width, 0.9, 0.12, "kapı genişliği");
+near(door[0].head, 2.05, 0.15, "kapı yüksekliği");
+assert.strictEqual(win.length, 1, "pencere bulunamadı");
+near(win[0].width, 1.2, 0.12, "pencere genişliği");
+near(win[0].sill, 0.9, 0.12, "denizlik yüksekliği");
+near(win[0].head, 2.1, 0.12, "pencere üst kotu");
+// Çok odalı: kapının ötesindeki 2. oda
+console.log("Odalar:", room.rooms.map((r) => `${r.name} ${r.area.toFixed(2)} m² (${r.walls.length} duvar, kapı ${r.doors}, pencere ${r.windows})`).join(" · "));
+assert.strictEqual(room.rooms.length, 2, "iki oda bulunmalı");
+near(room.rooms[1].area, scene.expected.area2, 0.3, "2. oda alanı");
+assert.strictEqual(room.rooms[1].walls.length, 4, "2. oda dikdörtgen");
+assert.strictEqual(room.rooms[1].doors, 1, "2. odanın kapısı");
+near(room.totalArea, scene.expected.area + scene.expected.area2, 0.5, "toplam alan");
 
 // 4) PLY gidiş-dönüş (mesh + normaller)
 const buf = C.writePLY(mesh, "RoomScan 3D\nreport {}");
@@ -113,10 +126,55 @@ near(room3.area, scene.expected.area, 0.4, "yol bilgisi olmadan alan");
 const a = C.parsePLY(new TextEncoder().encode("ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n1 1 0\n0 1 0\n4 0 1 2 3\n").buffer);
 assert.deepStrictEqual(Array.from(a.idx), [0, 1, 2, 0, 2, 3]);
 assert(C.writeOBJ(mesh).split("\n").filter((l) => l.startsWith("f ")).length === mesh.tcount);
+assert.deepStrictEqual(room.counts, { doors: 1, windows: 1, passages: 0 }, "fiziksel açıklık sayısı (ortak kapı bir kez)");
 const svg = C.floorPlanSVG(room, "test");
 assert(svg.startsWith("<svg") && svg.includes("m²"));
 require("fs").mkdirSync(__dirname + "/../test-output", { recursive: true });
 require("fs").writeFileSync(__dirname + "/../test-output/plan.svg", svg);
+assert((svg.match(/<polygon/g) || []).length === room.rooms.length, "SVG her odayı çizmeli");
+assert((svg.match(/ A [0-9.]+ [0-9.]+ 0 0 [01] /g) || []).length === 1, "SVG kapı yayları (ortak kapı bir kez)");
+// DXF: geçerli grup kodu çiftleri, katmanlar, kapı başına bir yay
+{
+  const dxf = C.floorPlanDXF(room), L = dxf.trim().split("\n");
+  assert(L.length % 2 === 0, "DXF çift satır");
+  assert(L[L.length - 1] === "EOF");
+  const ents = []; for (let i = 0; i < L.length; i += 2) if (L[i] === "0") ents.push(L[i + 1]);
+  const nArc = ents.filter((e) => e === "ARC").length, nLine = ents.filter((e) => e === "LINE").length;
+  assert.strictEqual(nArc, 1, "DXF kapı yayı (ortak kapı bir kez)");
+  assert(nLine >= room.rooms.reduce((t, r) => t + r.walls.length, 0), "DXF duvar çizgileri");
+  require("fs").writeFileSync(__dirname + "/../test-output/plan.dxf", dxf);
+  console.log(`✓ DXF: ${nLine} çizgi, ${nArc} yay, ${ents.filter((e) => e === "TEXT").length} yazı`);
+}
+// Temiz model: zemin alanı = oda alanları, duvar alanı = net duvar alanı, normaller odaya bakar
+{
+  const cm = C.buildCleanModel(room, mesh, { ceiling: true });
+  let floorA = 0, wallA = 0, bad = 0;
+  for (let t = 0; t < cm.idx.length; t += 3) {
+    const [i, j, k] = [cm.idx[t], cm.idx[t + 1], cm.idx[t + 2]];
+    const p = (q) => [cm.pos[q * 3], cm.pos[q * 3 + 1], cm.pos[q * 3 + 2]];
+    const A = p(i), B = p(j), Cc = p(k);
+    const e1 = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], e2 = [Cc[0] - A[0], Cc[1] - A[1], Cc[2] - A[2]];
+    const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    const ar = Math.hypot(...n) / 2;
+    if (n[0] * cm.nor[i * 3] + n[1] * cm.nor[i * 3 + 1] + n[2] * cm.nor[i * 3 + 2] <= 0) bad++;
+    if (cm.nor[i * 3 + 1] > 0.9) floorA += ar; else if (Math.abs(cm.nor[i * 3 + 1]) < 0.1) wallA += ar;
+  }
+  assert.strictEqual(bad, 0, "temiz model sarım yönü");
+  near(floorA, room.totalArea, 1e-3, "temiz model zemin alanı");
+  near(wallA, room.rooms.reduce((t, r) => t + r.netWallArea, 0), 0.05, "temiz model net duvar alanı");
+  // duvar normalleri oda içine: duvar ortasından normal yönünde 10 cm, poligon içinde olmalı
+  const inside = (P, x, z) => { let c = false; for (let i = 0, j = P.length - 1; i < P.length; j = i++) if ((P[i][1] > z) !== (P[j][1] > z) && x < P[i][0] + (z - P[i][1]) / (P[j][1] - P[i][1]) * (P[j][0] - P[i][0])) c = !c; return c; };
+  let outN = 0;
+  for (let t = 0; t < cm.idx.length; t += 3) {
+    const i = cm.idx[t]; if (Math.abs(cm.nor[i * 3 + 1]) > 0.1) continue;
+    const q = [cm.idx[t], cm.idx[t + 1], cm.idx[t + 2]];
+    const cx = q.reduce((s2, v) => s2 + cm.pos[v * 3], 0) / 3 + cm.nor[i * 3] * 0.1, cz = q.reduce((s2, v) => s2 + cm.pos[v * 3 + 2], 0) / 3 + cm.nor[i * 3 + 2] * 0.1;
+    if (!room.rooms.some((r) => inside(r.polygon, cx, cz))) outN++;
+  }
+  assert.strictEqual(outN, 0, "duvar normalleri odaya bakmalı");
+  console.log(`✓ temiz model: ${cm.vcount} köşe, ${cm.tcount} üçgen`);
+  require("fs").writeFileSync(__dirname + "/../test-output/clean.obj", C.writeOBJ(cm));
+}
 
 // 5) Sağlamlık: farklı açı + 3× gürültü; tavanı hiç taranmamış tarama
 function run(cfg, pitches, voxel) {
