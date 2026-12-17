@@ -1,0 +1,740 @@
+<!doctype html>
+<html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#080d16"><title>RoomScan 3D</title>
+<style>
+:root{color-scheme:dark;--bg:#080d16;--panel:#111a29;--line:#25354b;--cyan:#55d8ff;--muted:#91a2b8;--warn:#ffc35c;--bad:#ff6b7f;--ok:#5cffb0}
+*{box-sizing:border-box}html,body{margin:0}
+body{background:radial-gradient(ellipse at 50% -20%,#18314b,var(--bg) 60%);font:14px system-ui,sans-serif;color:#edf6ff;min-height:100vh}
+.wrap{max-width:1100px;margin:auto;padding:16px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+.brand{font-size:20px;font-weight:800;letter-spacing:.4px}.brand span{color:var(--cyan)}
+.status{font-size:12px;color:#a9bed2;border:1px solid var(--line);border-radius:99px;padding:7px 10px}
+.panel{background:linear-gradient(145deg,#121d2d,#0c1421);border:1px solid var(--line);border-radius:16px;overflow:hidden;min-width:0;margin-bottom:12px}
+.head{padding:12px 14px;border-bottom:1px solid var(--line);font-weight:700;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.body{padding:12px 14px;line-height:1.5;color:#c8d8e8}
+.controls{display:flex;flex-wrap:wrap;gap:8px;padding:12px}
+.btn{border:1px solid #31445c;background:#17263a;color:#edf6ff;border-radius:10px;padding:11px 13px;font-weight:650;font-size:14px;cursor:pointer}
+.btn.primary{background:#087da4;border-color:#159ac5}.btn.danger{background:#5a1a26;border-color:#8a2c3c}
+.btn:disabled{opacity:.4;cursor:default}.btn.on{background:#0d5a44;border-color:#1c9c76}
+.small{font-size:12px;color:var(--muted)}
+.checks{list-style:none;margin:0;padding:0}.checks li{padding:4px 0}.checks b{display:inline-block;width:22px}
+.y{color:var(--ok)}.n{color:var(--bad)}.w{color:var(--warn)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px;padding:12px}
+.metric{background:#0a1220;border:1px solid var(--line);border-radius:10px;padding:9px}
+.metric b{display:block;font-size:18px}.metric small{color:var(--muted)}
+.view{position:relative;aspect-ratio:4/3;background:#05090f;overflow:hidden;touch-action:none}
+.view canvas,.view video{width:100%;height:100%;display:block;object-fit:cover}
+.overlayTag{position:absolute;left:10px;bottom:10px;background:#05090dcc;padding:6px 9px;border-radius:8px;font-size:11px;color:#c8d8e8;pointer-events:none}
+label.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0}
+select,input[type=text]{background:#0a1220;color:#edf6ff;border:1px solid var(--line);border-radius:8px;padding:7px}
+input[type=range]{width:160px}
+.hidden{display:none!important}
+#scanList{list-style:none;margin:0;padding:0}#scanList li{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #1a283a;gap:8px}
+#scanList li:last-child{border:0}
+#log{font-size:12px;color:#9fb2c8;padding:0 14px 12px;white-space:pre-wrap}
+/* ---- AR DOM katmanı ---- */
+#ar{position:fixed;inset:0;pointer-events:none;color:#fff;font:14px system-ui,sans-serif}
+#ar .bar{position:absolute;left:0;right:0;top:0;padding:calc(env(safe-area-inset-top) + 10px) 12px 10px;background:linear-gradient(#000a,#0000);display:flex;flex-wrap:wrap;gap:6px}
+#ar .chip{background:#05090ddd;border:1px solid #ffffff22;border-radius:99px;padding:6px 10px;font-size:12px}
+#ar .msg{position:absolute;left:50%;top:38%;transform:translate(-50%,-50%);background:#05090de6;padding:10px 14px;border-radius:12px;font-weight:650;text-align:center;max-width:80%}
+#ar .cross{position:absolute;left:50%;top:50%;width:34px;height:34px;margin:-17px 0 0 -17px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 0 1px #0008}
+#ar .cross::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:50%}
+#ar .cross.miss{border-color:#ffffff55}
+#ar .dist{position:absolute;left:50%;top:50%;transform:translate(-50%,26px);font-size:13px;font-weight:700;text-shadow:0 1px 3px #000}
+#ar .actions{position:absolute;left:0;right:0;bottom:0;padding:12px 12px calc(env(safe-area-inset-bottom) + 14px);display:flex;gap:8px;justify-content:center;flex-wrap:wrap;background:linear-gradient(#0000,#000a);pointer-events:auto}
+#ar .actions .btn{flex:1;min-width:90px;max-width:180px}
+@media(max-width:720px){.wrap{padding:11px}.grid2{grid-template-columns:1fr}}
+</style></head><body>
+<main class="wrap">
+<header class="top"><div class="brand">ROOM<span>SCAN</span> 3D</div><div class="status" id="status">Hazırlanıyor…</div></header>
+
+<!-- ================= ANA EKRAN ================= -->
+<section id="home">
+  <div class="panel">
+    <div class="head">Cihaz uyumluluğu</div>
+    <div class="body"><ul class="checks" id="checks"></ul></div>
+    <div class="controls">
+      <button class="btn primary" id="startAR" disabled>AR ile odayı tara</button>
+      <button class="btn" id="openPhoto">Fotoğraf modu</button>
+      <label class="btn" for="plyFile">PLY dosyası aç</label><input type="file" id="plyFile" accept=".ply" class="hidden">
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="panel">
+      <div class="head">Tarama ayarları</div>
+      <div class="body">
+        <label class="row">Çözünürlük (voksel)<select id="optVoxel"><option value="0.02">2 cm · ayrıntılı</option><option value="0.03" selected>3 cm · dengeli</option><option value="0.05">5 cm · hızlı</option></select></label>
+        <label class="row">En uzak derinlik<select id="optRange"><option value="3">3 m · daha doğru</option><option value="4" selected>4 m</option><option value="5">5 m · geniş oda</option></select></label>
+        <label class="row">Kamera rengini dikey çevir<input type="checkbox" id="optFlip"></label>
+        <div class="small">Renkler duvarlarla uyuşmuyorsa (tavan rengi zeminde vb.) bu ayarı aç.</div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="head">Kayıtlı taramalar <button class="btn" id="refreshScans" style="padding:6px 10px">Yenile</button></div>
+      <div class="body"><ul id="scanList"><li class="small">Yükleniyor…</li></ul></div>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="head">Nasıl taranır?</div>
+    <div class="body">
+      1. <b>AR ile odayı tara</b>'ya bas. Telefonu yavaşça sağa sola gezdir, ARCore zemini bulsun.<br>
+      2. Odanın ortasında dur ve kendi etrafında <b>yavaşça</b> dön. Önce duvarları göğüs hizasında, sonra telefonu eğip zemini ve tavanı tara.<br>
+      3. Taranan yüzeyler ekranda renkli noktalar olarak birikir. Boş kalan yerlere yönel.<br>
+      4. <b>Ölç</b> ile iki nokta arasındaki mesafeyi ölçebilirsin. Bitirince 3D model, oda ölçüleri ve kat planı açılır.<br>
+      <span class="small">Derinliği ARCore Depth API ölçer: 0,5–4 m arasında tipik hata %1–3'tür. İyi ışık ve dokulu yüzeyler sonucu iyileştirir. Düz beyaz duvarlarda, camda ve aynada hata artar.</span>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SONUÇ / GÖRÜNTÜLEYİCİ ================= -->
+<section id="result" class="hidden">
+  <div class="panel">
+    <div class="head"><span id="resultTitle">3D oda modeli</span><span class="small" id="viewerInfo"></span></div>
+    <div class="view" id="viewerBox" style="aspect-ratio:auto;height:min(62vh,560px)"><canvas id="viewer"></canvas><div class="overlayTag">Döndür: sürükle · Yakınlaş: iki parmak / tekerlek · Kaydır: iki parmakla sürükle / sağ tık</div></div>
+    <div class="controls">
+      <button class="btn" id="vColor">Renk: kamera</button>
+      <button class="btn" id="vTop">Üstten</button>
+      <button class="btn" id="vReset">Ortala</button>
+      <button class="btn on" id="vBox">Oda kutusu</button>
+      <label class="row" style="padding:0 6px">Tavanı kes <input type="range" id="vClip" min="0" max="1000" value="1000"></label>
+      <label class="row" style="padding:0 6px">Nokta <input type="range" id="vSize" min="1" max="40" value="12"></label>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="panel">
+      <div class="head">Oda ölçüleri</div>
+      <div class="metrics" id="dims"></div>
+      <div class="body small" id="dimsNote"></div>
+    </div>
+    <div class="panel">
+      <div class="head">Kat planı <span class="small">duvar noktalarının üstten izdüşümü</span></div>
+      <div style="padding:10px"><canvas id="plan" style="width:100%;height:auto;display:block;background:#05090f;border-radius:10px"></canvas></div>
+    </div>
+  </div>
+  <div class="panel hidden" id="measPanel"><div class="head">AR ölçümleri</div><div class="body" id="measList"></div></div>
+  <div class="panel">
+    <div class="controls">
+      <input type="text" id="scanName" placeholder="Tarama adı (ör. salon)" style="flex:1;min-width:140px">
+      <button class="btn primary" id="saveServer">Sunucuya kaydet</button>
+      <button class="btn" id="dlPly">PLY indir</button>
+      <button class="btn" id="dlReport">Rapor (JSON)</button>
+      <button class="btn" id="back">Ana ekran</button>
+    </div>
+    <div id="log"></div>
+  </div>
+</section>
+
+<!-- ================= FOTOĞRAF MODU ================= -->
+<section id="photo" class="hidden">
+  <div class="panel">
+    <div class="head">Fotoğraf modu · fotogrametri için kare toplama <span class="small" id="photoCount">0 kare</span></div>
+    <div class="view"><video id="video" autoplay muted playsinline></video></div>
+    <div class="controls">
+      <button class="btn primary" id="pStart">Kamerayı başlat</button>
+      <button class="btn" id="pSnap" disabled>Kare kaydet</button>
+      <button class="btn" id="pAuto" disabled>Otomatik (her 1 sn)</button>
+      <button class="btn" id="pBack">Ana ekran</button>
+    </div>
+    <div class="body small">Cihazın AR derinliği desteklemiyorsa bu modu kullan. Kareler sunucuda <code>captures/</code> klasörüne kaydedilir. Odayı her açıdan, %70+ örtüşmeyle çek. Sonra kareleri bilgisayarda <b>Meshroom</b> veya <b>COLMAP</b> ile işleyip gerçek 3D mesh üret. Fotogrametri modelinin ölçeği keyfidir, bilinen bir mesafeyle ölçeklenmelidir.</div>
+    <div id="pLog" class="body small"></div>
+  </div>
+</section>
+</main>
+
+<!-- AR sırasında görünen DOM katmanı (dom-overlay) -->
+<div id="ar" class="hidden">
+  <div class="bar">
+    <span class="chip" id="arPts">0 nokta</span>
+    <span class="chip" id="arTime">0:00</span>
+    <span class="chip" id="arTrack">Takip: —</span>
+    <span class="chip hidden" id="arMeas"></span>
+  </div>
+  <div class="cross miss hidden" id="arCross"></div><div class="dist" id="arDist"></div>
+  <div class="msg" id="arMsg">Telefonu yavaşça gezdir…</div>
+  <div class="actions" id="arActions">
+    <button class="btn" id="arPause">Duraklat</button>
+    <button class="btn" id="arMeasure">Ölç: A noktası</button>
+    <button class="btn" id="arPreview">Noktalar: açık</button>
+    <button class="btn primary" id="arFinish">Bitir</button>
+  </div>
+</div>
+
+<script src="scan-core.js"></script>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const C = window.ScanCore;
+const settings = Object.assign({ voxel: 0.03, range: 4, flip: false }, JSON.parse(localStorage.getItem("rs3d") || "{}"));
+$("#optVoxel").value = String(settings.voxel); $("#optRange").value = String(settings.range); $("#optFlip").checked = settings.flip;
+for (const [id, key, conv] of [["#optVoxel", "voxel", Number], ["#optRange", "range", Number], ["#optFlip", "flip", null]])
+  $(id).onchange = (e) => { settings[key] = conv ? conv(e.target.value) : e.target.checked; localStorage.setItem("rs3d", JSON.stringify(settings)); };
+
+function show(id) { for (const s of ["#home", "#result", "#photo"]) $(s).classList.toggle("hidden", s !== id); scrollTo(0, 0); }
+function setStatus(t) { $("#status").textContent = t; }
+function log(t) { $("#log").textContent = t; }
+const fmtM = (v) => v.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " m";
+const fmtM2 = (v) => v.toLocaleString("tr-TR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+/* =====================================================================
+   WebGL nokta bulutu çizici (AR ve görüntüleyici ortak)
+   ===================================================================== */
+const POINT_VS = `
+attribute vec3 aPos; attribute vec3 aCol;
+uniform mat4 uMVP; uniform float uSize; uniform float uClipY; uniform float uMode; uniform vec2 uYR;
+varying vec3 vCol; varying float vCut;
+vec3 ramp(float t){ t=clamp(t,0.,1.); return clamp(vec3(1.5-abs(4.*t-3.),1.5-abs(4.*t-2.),1.5-abs(4.*t-1.)),0.,1.); }
+void main(){
+  gl_Position = uMVP*vec4(aPos,1.);
+  gl_PointSize = clamp(uSize/max(gl_Position.w,0.05),1.,48.);
+  vCol = uMode>0.5 ? ramp((aPos.y-uYR.x)/(uYR.y-uYR.x)) : aCol/255.;
+  vCut = aPos.y-uClipY;
+}`;
+const POINT_FS = `
+precision mediump float; varying vec3 vCol; varying float vCut; uniform float uAlpha;
+void main(){ if(vCut>0.) discard; vec2 d=gl_PointCoord-.5; if(dot(d,d)>.25) discard; gl_FragColor=vec4(vCol,uAlpha); }`;
+const LINE_VS = `attribute vec3 aPos; uniform mat4 uMVP; void main(){ gl_Position=uMVP*vec4(aPos,1.); }`;
+const LINE_FS = `precision mediump float; uniform vec4 uColor; void main(){ gl_FragColor=uColor; }`;
+
+function program(gl, vs, fs) {
+  const mk = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, vs)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {}, a = {};
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) { const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n); }
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES); i++) { const n = gl.getActiveAttrib(p, i).name; a[n] = gl.getAttribLocation(p, n); }
+  return { p, u, a };
+}
+
+function makeRenderer(gl, capacity) {
+  const pts = program(gl, POINT_VS, POINT_FS), lin = program(gl, LINE_VS, LINE_FS);
+  const posBuf = gl.createBuffer(), colBuf = gl.createBuffer(), lineBuf = gl.createBuffer();
+  let count = 0, cap = 0;
+  function alloc(n) {
+    cap = n;
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, n * 12, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.bufferData(gl.ARRAY_BUFFER, n * 12, gl.DYNAMIC_DRAW);
+  }
+  if (capacity) alloc(capacity);
+  return {
+    get count() { return count; },
+    // Tam veri (görüntüleyici)
+    set(pos, colU8, n) {
+      const col = new Float32Array(n * 3); for (let i = 0; i < n * 3; i++) col[i] = colU8[i];
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferData(gl.ARRAY_BUFFER, pos.subarray(0, n * 3), gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW);
+      count = n; cap = n;
+    },
+    // Artımlı ekleme (AR önizleme): [count, n) aralığını yükle
+    append(pos, colF, n) {
+      n = Math.min(n, cap); if (n <= count) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.bufferSubData(gl.ARRAY_BUFFER, count * 12, pos.subarray(count * 3, n * 3));
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.bufferSubData(gl.ARRAY_BUFFER, count * 12, colF.subarray(count * 3, n * 3));
+      count = n;
+    },
+    reset() { count = 0; },
+    draw(mvp, o) {
+      if (!count) return;
+      gl.useProgram(pts.p);
+      gl.uniformMatrix4fv(pts.u.uMVP, false, mvp);
+      gl.uniform1f(pts.u.uSize, o.size); gl.uniform1f(pts.u.uClipY, o.clipY ?? 1e9);
+      gl.uniform1f(pts.u.uMode, o.mode || 0); gl.uniform2f(pts.u.uYR, o.yMin ?? -2, o.yMax ?? 2); gl.uniform1f(pts.u.uAlpha, o.alpha ?? 1);
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf); gl.enableVertexAttribArray(pts.a.aPos); gl.vertexAttribPointer(pts.a.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf); gl.enableVertexAttribArray(pts.a.aCol); gl.vertexAttribPointer(pts.a.aCol, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, count);
+      gl.disableVertexAttribArray(pts.a.aCol);
+    },
+    lines(mvp, verts, color) {
+      if (!verts.length) return;
+      gl.useProgram(lin.p); gl.uniformMatrix4fv(lin.u.uMVP, false, mvp); gl.uniform4fv(lin.u.uColor, color);
+      gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(lin.a.aPos); gl.vertexAttribPointer(lin.a.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.LINES, 0, verts.length / 3);
+    },
+  };
+}
+
+/* =====================================================================
+   Uyumluluk kontrolü
+   ===================================================================== */
+async function checkSupport() {
+  const rows = [];
+  const add = (ok, text) => rows.push(`<li><b class="${ok === true ? "y" : ok === false ? "n" : "w"}">${ok === true ? "✓" : ok === false ? "✗" : "!"}</b>${text}</li>`);
+  add(isSecureContext, isSecureContext ? "Güvenli bağlam (localhost / HTTPS)" : "Güvenli bağlam yok. Bu telefonda <code>http://localhost:8080</code> ile aç ya da HTTPS kullan");
+  let ar = false;
+  if (navigator.xr) { try { ar = await navigator.xr.isSessionSupported("immersive-ar"); } catch {} }
+  add(ar, ar ? "WebXR AR (ARCore) destekleniyor" : "WebXR AR yok. Android'de güncel <b>Chrome</b> ve <b>Google Play Services for AR</b> gerekli");
+  add(ar ? null : false, "Derinlik (Depth API): oturum başlayınca denetlenir. ARCore Depth destekli cihaz gerekli");
+  add(!!navigator.mediaDevices?.getUserMedia, "Kamera erişimi (fotoğraf modu)");
+  $("#checks").innerHTML = rows.join("");
+  $("#startAR").disabled = !ar;
+  setStatus(ar ? "AR hazır" : "AR yok · fotoğraf modu / görüntüleyici");
+}
+
+/* =====================================================================
+   AR TARAMA
+   ===================================================================== */
+const AR = {};
+async function startAR() {
+  const overlay = $("#ar");
+  overlay.classList.remove("hidden");
+  // Katman düğmelerine dokunmak XR 'select' üretmesin
+  $("#arActions").addEventListener("beforexrselect", (e) => e.preventDefault());
+  const depthSensing = { usagePreference: ["cpu-optimized"], dataFormatPreference: ["luminance-alpha", "float32"] };
+  let session;
+  try {
+    session = await navigator.xr.requestSession("immersive-ar", {
+      requiredFeatures: ["local", "depth-sensing"],
+      optionalFeatures: ["dom-overlay", "hit-test", "camera-access"],
+      domOverlay: { root: overlay }, depthSensing,
+    });
+  } catch (e) {
+    overlay.classList.add("hidden");
+    alert("AR derinlik oturumu başlatılamadı:\n" + e.message + "\n\nCihazın ARCore Depth API'yi desteklemiyor olabilir. Fotoğraf modunu kullanabilirsin.");
+    return;
+  }
+  if (session.depthUsage && session.depthUsage !== "cpu-optimized") {
+    session.end(); overlay.classList.add("hidden");
+    alert("Bu cihaz yalnızca GPU derinliği sunuyor; CPU derinliği gerekli."); return;
+  }
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl2", { xrCompatible: true, alpha: true, antialias: false }) || canvas.getContext("webgl", { xrCompatible: true, alpha: true });
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  const refSpace = await session.requestReferenceSpace("local");
+  let hitSource = null;
+  try { hitSource = await session.requestHitTestSource({ space: await session.requestReferenceSpace("viewer") }); } catch {}
+  let binding = null;
+  try { if (session.enabledFeatures ? session.enabledFeatures.includes("camera-access") : true) binding = new XRWebGLBinding(session, gl); } catch {}
+
+  Object.assign(AR, {
+    session, gl, refSpace, hitSource, binding,
+    grid: new C.VoxelGrid(settings.voxel), range: settings.range, flip: settings.flip,
+    renderer: makeRenderer(gl, 600000), cam: null,
+    scanning: true, preview: true, frame: 0, t0: performance.now(), paused: 0, pauseAt: 0,
+    lastQ: null, lastT: 0, hit: null, measA: null, measures: [], cameraOK: false, depthOK: false, depthSeen: 0,
+  });
+  $("#arCross").classList.toggle("hidden", !hitSource);
+  $("#arMeasure").classList.toggle("hidden", !hitSource);
+  updateARButtons();
+  session.addEventListener("end", finishAR);
+  session.requestAnimationFrame(onXRFrame);
+}
+
+function updateARButtons() {
+  $("#arPause").textContent = AR.scanning ? "Duraklat" : "Devam et";
+  $("#arPreview").textContent = "Noktalar: " + (AR.preview ? "açık" : "kapalı");
+  $("#arMeasure").textContent = AR.measA ? "Ölç: B noktası" : "Ölç: A noktası";
+}
+$("#arPause").onclick = () => {
+  AR.scanning = !AR.scanning;
+  if (!AR.scanning) AR.pauseAt = performance.now(); else AR.paused += performance.now() - AR.pauseAt;
+  updateARButtons();
+};
+$("#arPreview").onclick = () => { AR.preview = !AR.preview; updateARButtons(); };
+$("#arFinish").onclick = () => AR.session && AR.session.end();
+$("#arMeasure").onclick = () => {
+  if (!AR.hit) { flash("Yüzey bulunamadı. Artıyı bir yüzeye tut"); return; }
+  if (!AR.measA) AR.measA = AR.hit.slice();
+  else {
+    const d = Math.hypot(AR.hit[0] - AR.measA[0], AR.hit[1] - AR.measA[1], AR.hit[2] - AR.measA[2]);
+    AR.measures.push({ a: AR.measA, b: AR.hit.slice(), d });
+    AR.measA = null;
+    $("#arMeas").classList.remove("hidden"); $("#arMeas").textContent = `Son ölçüm: ${fmtM(d)}`;
+  }
+  updateARButtons();
+};
+let flashT = 0;
+function flash(t) { $("#arMsg").textContent = t; $("#arMsg").classList.remove("hidden"); flashT = performance.now() + 2500; }
+
+// Kamera görüntüsünü depth örnekleme ızgarası boyutunda küçük bir FBO'ya çizip okur
+function readCamera(view, GW, GH) {
+  const { gl, binding } = AR;
+  if (!binding || !view.camera) return null;
+  let tex;
+  try { tex = binding.getCameraImage(view.camera); } catch { return null; }
+  if (!tex) return null;
+  if (!AR.cam || AR.cam.w !== GW || AR.cam.h !== GH) {
+    if (!AR.cam) {
+      const prog = program(gl, "attribute vec2 p; varying vec2 uv; void main(){ uv=p*.5+.5; gl_Position=vec4(p,0.,1.); }",
+        "precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor=texture2D(t,uv); }");
+      const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      AR.cam = { prog, buf, fbo: gl.createFramebuffer(), tex: gl.createTexture() };
+    }
+    gl.bindTexture(gl.TEXTURE_2D, AR.cam.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, GW, GH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, AR.cam.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, AR.cam.tex, 0);
+    AR.cam.w = GW; AR.cam.h = GH; AR.cam.px = new Uint8Array(GW * GH * 4);
+  }
+  const c = AR.cam;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, c.fbo);
+  gl.viewport(0, 0, GW, GH); gl.disable(gl.BLEND);
+  gl.useProgram(c.prog.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(c.prog.u.t, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, c.buf); gl.enableVertexAttribArray(c.prog.a.p); gl.vertexAttribPointer(c.prog.a.p, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.readPixels(0, 0, GW, GH, gl.RGBA, gl.UNSIGNED_BYTE, c.px);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return c.px; // satır 0 = görüntünün altı (GL kuralı)
+}
+
+// Bir görünümün derinliğini dünya noktalarına çevirip voksel ızgarasına ekler
+function integrate(frame, view, vp) {
+  let di;
+  try { di = frame.getDepthInformation(view); } catch { return; }
+  if (!di) return;
+  AR.depthOK = true;
+  const GW = 80, GH = Math.max(1, Math.round((GW * vp.height) / vp.width));
+  const D = AR.dbuf && AR.dbuf.length === GW * GH ? AR.dbuf : (AR.dbuf = new Float32Array(GW * GH));
+  for (let j = 0; j < GH; j++) {
+    const ny = (j + 0.5) / GH;
+    for (let i = 0; i < GW; i++) D[j * GW + i] = di.getDepthInMeters((i + 0.5) / GW, ny);
+  }
+  const px = readCamera(view, GW, GH);
+  AR.cameraOK = !!px;
+  const P = view.projectionMatrix, M = view.transform.matrix;
+  const tmp = [0, 0, 0], w = [0, 0, 0], maxD = AR.range, flip = AR.flip;
+  let added = 0;
+  for (let j = 1; j < GH - 1; j++) {
+    for (let i = 1; i < GW - 1; i++) {
+      const k = j * GW + i, d = D[k];
+      if (!(d > 0.25 && d < maxD)) continue;
+      // Uçan piksel filtresi: derinlik süreksizliği olan kenarları at
+      const tol = 0.03 * d + 0.01;
+      if (Math.abs(D[k - 1] - d) > tol || Math.abs(D[k + 1] - d) > tol || Math.abs(D[k - GW] - d) > tol || Math.abs(D[k + GW] - d) > tol) continue;
+      C.unprojectToView(P, (i + 0.5) / GW, (j + 0.5) / GH, d, tmp);
+      C.transformPoint(M, tmp, w);
+      let r = 190, g = 200, b = 215;
+      if (px) { const row = flip ? j : GH - 1 - j, o = (row * GW + i) * 4; r = px[o]; g = px[o + 1]; b = px[o + 2]; }
+      if (AR.grid.add(w[0], w[1], w[2], r, g, b)) added++;
+    }
+  }
+  return added;
+}
+
+function onXRFrame(t, frame) {
+  const s = frame.session; s.requestAnimationFrame(onXRFrame);
+  const { gl, refSpace } = AR, layer = s.renderState.baseLayer;
+  const pose = frame.getViewerPose(refSpace);
+  AR.frame++;
+  let msg = "";
+  if (!pose) msg = "Takip başlatılıyor. Telefonu yavaşça gezdir…";
+  else {
+    const view = pose.views[0], vp = layer.getViewport(view);
+    const tracked = !pose.emulatedPosition;
+    // Açısal hız: hızlı dönüşte bulanık kare → derinlik güvenilmez
+    const q = view.transform.orientation, dt = (t - AR.lastT) / 1000;
+    let omega = 0;
+    if (AR.lastQ && dt > 0) { const dot = Math.min(1, Math.abs(q.x * AR.lastQ.x + q.y * AR.lastQ.y + q.z * AR.lastQ.z + q.w * AR.lastQ.w)); omega = (2 * Math.acos(dot)) / dt; }
+    AR.lastQ = { x: q.x, y: q.y, z: q.z, w: q.w }; AR.lastT = t;
+    $("#arTrack").textContent = "Takip: " + (tracked ? "iyi" : "kayıp");
+    if (!tracked) msg = "Takip kayboldu. Az önce taradığın yere dön";
+    else if (omega > 1.4) msg = "Çok hızlı. Daha yavaş dön";
+    else if (AR.scanning && AR.frame % 3 === 0) integrate(frame, view, vp);
+    if (AR.scanning && tracked && AR.frame > 90 && !AR.depthOK) msg = "Derinlik verisi gelmiyor. Biraz hareket et";
+
+    // Hit-test (ölçüm artısı)
+    AR.hit = null;
+    if (AR.hitSource) {
+      const hr = frame.getHitTestResults(AR.hitSource);
+      if (hr.length) { const p = hr[0].getPose(refSpace).transform.position; AR.hit = [p.x, p.y, p.z]; }
+      $("#arCross").classList.toggle("miss", !AR.hit);
+      const cp = view.transform.position;
+      $("#arDist").textContent = AR.hit ? (AR.measA ? "A→ " + fmtM(Math.hypot(AR.hit[0] - AR.measA[0], AR.hit[1] - AR.measA[1], AR.hit[2] - AR.measA[2]))
+        : fmtM(Math.hypot(AR.hit[0] - cp.x, AR.hit[1] - cp.y, AR.hit[2] - cp.z))) : "";
+    }
+
+    // Çizim: kamera görüntüsü tarayıcı tarafından arkada; biz yalnızca katmanı çiziyoruz
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    const mvp = C.mul4(view.projectionMatrix, view.transform.inverse.matrix);
+    if (AR.preview) {
+      AR.renderer.append(AR.grid.pos, AR.grid.col, AR.grid.count);
+      AR.renderer.draw(mvp, { size: AR.grid.size * view.projectionMatrix[5] * vp.height / 2, alpha: 0.85 });
+    }
+    const lines = [];
+    for (const m of AR.measures) lines.push(...m.a, ...m.b);
+    if (AR.measA && AR.hit) lines.push(...AR.measA, ...AR.hit);
+    gl.disable(gl.DEPTH_TEST);
+    AR.renderer.lines(mvp, lines, [1, 0.85, 0.2, 1]);
+  }
+  if (performance.now() > flashT) {
+    if (!msg && AR.frame < 200) msg = AR.depthOK ? "Etrafında yavaşça dön. Duvarlar, zemin ve tavan" : "Telefonu yavaşça gezdir…";
+    if (!AR.scanning) msg = "Duraklatıldı";
+    $("#arMsg").textContent = msg; $("#arMsg").classList.toggle("hidden", !msg);
+  }
+  if (AR.frame % 15 === 0) {
+    $("#arPts").textContent = AR.grid.count.toLocaleString("tr-TR") + " nokta" + (AR.depthOK && !AR.cameraOK && AR.binding === null ? " · renksiz" : "");
+    const sec = Math.floor((performance.now() - AR.t0 - AR.paused - (AR.scanning ? 0 : performance.now() - AR.pauseAt)) / 1000);
+    $("#arTime").textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+  }
+}
+
+function finishAR() {
+  $("#ar").classList.add("hidden");
+  const grid = AR.grid, measures = AR.measures;
+  AR.session = null;
+  if (!grid || grid.count < 500) { alert("Yeterli derinlik verisi toplanamadı (" + (grid ? grid.count : 0) + " nokta). Daha uzun ve yavaş tara."); return; }
+  // 2+ kez doğrulanmış vokseller; yetersizse hepsi
+  let cloud = grid.export(2);
+  if (cloud.count < grid.count * 0.25) cloud = grid.export(1);
+  openResult(cloud, { title: "Yeni tarama", measures, source: "ar", voxel: grid.size });
+}
+
+/* =====================================================================
+   SONUÇ: 3D görüntüleyici, ölçüler, kat planı
+   ===================================================================== */
+const V = { yaw: 0.6, pitch: 0.5, dist: 6, target: [0, 0, 0], mode: 0, box: true, clip: 1, size: 12 };
+let viewerGL = null, viewerR = null, current = null;
+
+function openResult(cloud, meta) {
+  show("#result");
+  const room = C.analyzeRoom(cloud);
+  current = { cloud, room, meta, date: new Date().toISOString() };
+  $("#resultTitle").textContent = meta.title || "3D oda modeli";
+  $("#viewerInfo").textContent = cloud.count.toLocaleString("tr-TR") + " nokta";
+  $("#saveServer").disabled = meta.source === "server";
+  log(meta.source === "server" ? "Sunucudan yüklendi: " + meta.file : "");
+  renderDims(room, meta);
+  setupViewer(cloud, room);
+  drawPlan(cloud, room);
+  const mp = $("#measPanel");
+  mp.classList.toggle("hidden", !(meta.measures && meta.measures.length));
+  if (meta.measures) $("#measList").innerHTML = meta.measures.map((m, i) => `${i + 1}. <b>${fmtM(m.d)}</b>`).join("<br>");
+}
+
+function renderDims(room, meta) {
+  if (!room.ok) { $("#dims").innerHTML = ""; $("#dimsNote").textContent = room.reason; return; }
+  const items = [
+    [fmtM(room.length), "Uzunluk"], [fmtM(room.width), "Genişlik"],
+    [fmtM(room.height), room.ceilingDetected ? "Tavan yüksekliği" : "Yükseklik (tavan yok)"],
+    [fmtM2(room.boxArea) + " m²", "Taban alanı (kutu)"], [fmtM2(room.measuredFloorArea) + " m²", "Taranan zemin"],
+    [fmtM2(room.volume) + " m³", "Hacim"],
+  ];
+  $("#dims").innerHTML = items.map(([v, k]) => `<div class="metric"><b>${v}</b><small>${k}</small></div>`).join("");
+  const notes = ["Ölçüler, odaya hizalanmış en küçük dikdörtgene göredir (duvar noktalarının %2–98'i). L biçimli odalarda kutu alanı gerçek alandan büyüktür; kat planına bak."];
+  if (!room.ceilingDetected) notes.push("Tavan yeterince taranmadı. Yükseklik, taranan en yüksek noktaya göredir (gerçek değerden küçük olabilir).");
+  if (room.measuredFloorArea < room.boxArea * 0.5) notes.push("Zeminin yarısından azı taranmış. Taranan zemin alanı eksik.");
+  $("#dimsNote").innerHTML = notes.join("<br>");
+}
+
+function setupViewer(cloud, room) {
+  const canvas = $("#viewer");
+  if (!viewerGL) {
+    viewerGL = canvas.getContext("webgl", { antialias: true }) || canvas.getContext("experimental-webgl");
+    if (!viewerGL) { log("WebGL yok, 3D görüntüleyici açılamadı."); return; }
+    viewerR = makeRenderer(viewerGL);
+    bindOrbit(canvas);
+    new ResizeObserver(drawViewer).observe(canvas);
+  }
+  viewerR.set(cloud.pos, cloud.col, cloud.count);
+  // Y aralığı ve merkez
+  const ys = [], n = cloud.count, step = Math.max(1, Math.floor(n / 20000));
+  let cx = 0, cz = 0, m = 0;
+  for (let i = 0; i < n; i += step) { ys.push(cloud.pos[i * 3 + 1]); cx += cloud.pos[i * 3]; cz += cloud.pos[i * 3 + 2]; m++; }
+  ys.sort((a, b) => a - b);
+  V.yMin = room.ok ? room.floorY : ys[Math.floor(ys.length * 0.01)];
+  V.yMax = room.ok ? room.ceilingY : ys[Math.floor(ys.length * 0.99)];
+  V.center = room.ok ? boxCenter(room, cloud) : [cx / m, (V.yMin + V.yMax) / 2, cz / m];
+  V.extent = room.ok ? Math.max(room.length, room.width, room.height) : 4;
+  // Renk verisi yoksa (kamera erişimi verilmemiş) yükseklik renklendirmesi
+  let varc = 0; for (let i = 0; i < n; i += step) varc += Math.abs(cloud.col[i * 3] - cloud.col[0]) + Math.abs(cloud.col[i * 3 + 2] - cloud.col[2]);
+  V.mode = varc / m < 4 ? 1 : 0; $("#vColor").textContent = "Renk: " + (V.mode ? "yükseklik" : "kamera");
+  // Tavan bulunduysa varsayılan olarak kesilir; oda içten görünür
+  V.clip = room.ok && room.ceilingDetected ? 0.9 : 1; $("#vClip").value = Math.round(V.clip * 1000);
+  resetView(); drawViewer();
+}
+function boxCenter(room) {
+  const c = Math.cos(room.angle), s = Math.sin(room.angle), u = room.minU + room.boxW / 2, v = room.minV + room.boxL / 2;
+  return [u * c - v * s, (room.floorY + room.ceilingY) / 2, u * s + v * c];
+}
+function resetView() { V.target = V.center.slice(); V.dist = V.extent * 1.6 + 1; V.yaw = 0.7; V.pitch = 0.6; }
+
+function drawViewer() {
+  if (!viewerGL || !current) return;
+  const gl = viewerGL, cv = gl.canvas, r = cv.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  gl.viewport(0, 0, w, h); gl.clearColor(0.02, 0.035, 0.06, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  const cp = Math.cos(V.pitch), eye = [V.target[0] + V.dist * cp * Math.sin(V.yaw), V.target[1] + V.dist * Math.sin(V.pitch), V.target[2] + V.dist * cp * Math.cos(V.yaw)];
+  const P = C.perspective(0.9, w / h, 0.05, 200), Vm = C.lookAt(eye, V.target, [0, 1, 0]), mvp = C.mul4(P, Vm);
+  const clipY = V.clip >= 0.999 ? 1e9 : V.yMin + (V.yMax - V.yMin) * V.clip + 0.001;
+  // uSize = 1 m uzaklıktaki piksel boyu: voksel kenarının izdüşümü × kaydırıcı
+  viewerR.draw(mvp, { size: (V.size / 12) * (current.meta.voxel || 0.03) * P[5] * h / 2 * 1.2, clipY, mode: V.mode, yMin: V.yMin, yMax: V.yMax });
+  const room = current.room;
+  if (V.box && room.ok) {
+    const c = Math.cos(room.angle), s = Math.sin(room.angle);
+    const corner = (u, v, y) => [u * c - v * s, y, u * s + v * c];
+    const us = [room.minU, room.minU + room.boxW], vs = [room.minV, room.minV + room.boxL], yy = [room.floorY, room.ceilingY];
+    const L = [];
+    const seg = (a, b) => L.push(...a, ...b);
+    for (const y of yy) { seg(corner(us[0], vs[0], y), corner(us[1], vs[0], y)); seg(corner(us[1], vs[0], y), corner(us[1], vs[1], y)); seg(corner(us[1], vs[1], y), corner(us[0], vs[1], y)); seg(corner(us[0], vs[1], y), corner(us[0], vs[0], y)); }
+    for (const u of us) for (const v of vs) seg(corner(u, v, yy[0]), corner(u, v, yy[1]));
+    viewerR.lines(mvp, L, [0.33, 0.85, 1, 1]);
+  }
+  const ms = current.meta.measures || [];
+  if (ms.length) { const L = []; for (const m of ms) L.push(...m.a, ...m.b); gl.disable(gl.DEPTH_TEST); viewerR.lines(mvp, L, [1, 0.85, 0.2, 1]); }
+}
+let rafPending = false;
+function redraw() { if (!rafPending) { rafPending = true; requestAnimationFrame(() => { rafPending = false; drawViewer(); }); } }
+
+function bindOrbit(el) {
+  const ptrs = new Map(); let last = null;
+  const pan = (dx, dy) => {
+    const k = V.dist * 0.0018, cy = Math.cos(V.yaw), sy = Math.sin(V.yaw);
+    V.target[0] -= (dx * cy) * k; V.target[2] -= (-dx * sy) * k; V.target[1] += dy * k;
+  };
+  el.addEventListener("contextmenu", (e) => e.preventDefault());
+  el.addEventListener("pointerdown", (e) => { el.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY, b: e.button }); last = null; });
+  el.addEventListener("pointerup", (e) => { ptrs.delete(e.pointerId); last = null; });
+  el.addEventListener("pointercancel", (e) => { ptrs.delete(e.pointerId); last = null; });
+  el.addEventListener("pointermove", (e) => {
+    const p = ptrs.get(e.pointerId); if (!p) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY;
+    if (ptrs.size === 1) {
+      if (p.b === 2 || e.shiftKey) pan(dx, dy);
+      else { V.yaw -= dx * 0.008; V.pitch = Math.max(-1.5, Math.min(1.55, V.pitch + dy * 0.008)); }
+    } else if (ptrs.size === 2) {
+      const [a, b] = [...ptrs.values()], d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      if (last) { V.dist = Math.max(0.3, Math.min(80, V.dist * (last.d / d))); pan(mx - last.mx, my - last.my); }
+      last = { d, mx, my };
+    }
+    redraw();
+  });
+  el.addEventListener("wheel", (e) => { e.preventDefault(); V.dist = Math.max(0.3, Math.min(80, V.dist * Math.exp(e.deltaY * 0.0012))); redraw(); }, { passive: false });
+}
+$("#vColor").onclick = () => { V.mode = 1 - V.mode; $("#vColor").textContent = "Renk: " + (V.mode ? "yükseklik" : "kamera"); redraw(); };
+$("#vTop").onclick = () => { V.pitch = 1.55; V.yaw = -(current?.room?.angle || 0); redraw(); };
+$("#vReset").onclick = () => { resetView(); redraw(); };
+$("#vBox").onclick = () => { V.box = !V.box; $("#vBox").classList.toggle("on", V.box); redraw(); };
+$("#vClip").oninput = (e) => { V.clip = e.target.value / 1000; redraw(); };
+$("#vSize").oninput = (e) => { V.size = +e.target.value; redraw(); };
+
+function drawPlan(cloud, room) {
+  const cv = $("#plan"), g = cv.getContext("2d");
+  const plan = room.ok ? C.floorPlanGrid(cloud, room, 0.05) : null;
+  const S = 560; cv.width = S; cv.height = S;
+  g.fillStyle = "#05090f"; g.fillRect(0, 0, S, S);
+  if (!plan) { g.fillStyle = "#91a2b8"; g.font = "16px system-ui"; g.fillText("Kat planı için yeterli duvar verisi yok", 20, 40); return; }
+  const pad = 60, sc = Math.min((S - 2 * pad) / (plan.W * plan.cell), (S - 2 * pad) / (plan.H * plan.cell));
+  const ox = (S - plan.W * plan.cell * sc) / 2, oy = (S - plan.H * plan.cell * sc) / 2;
+  let max = 1; for (const v of plan.grid) if (v > max) max = v;
+  const thr = Math.max(2, max * 0.03);
+  for (let y = 0; y < plan.H; y++) for (let x = 0; x < plan.W; x++) {
+    const v = plan.grid[y * plan.W + x]; if (v < thr) continue;
+    const a = Math.min(1, 0.35 + v / (max * 0.4));
+    g.fillStyle = `rgba(85,216,255,${a})`;
+    g.fillRect(ox + x * plan.cell * sc, oy + y * plan.cell * sc, Math.ceil(plan.cell * sc), Math.ceil(plan.cell * sc));
+  }
+  // Odaya hizalı kutu ve ölçü çizgileri
+  const bx = ox + (room.minU - plan.u0) * sc, by = oy + (room.minV - plan.v0) * sc, bw = room.boxW * sc, bh = room.boxL * sc;
+  g.strokeStyle = "#ffc35c"; g.setLineDash([6, 5]); g.lineWidth = 1.5; g.strokeRect(bx, by, bw, bh); g.setLineDash([]);
+  g.fillStyle = "#ffc35c"; g.font = "bold 16px system-ui"; g.textAlign = "center";
+  g.fillText(fmtM(room.boxW), bx + bw / 2, by - 12);
+  g.save(); g.translate(bx - 14, by + bh / 2); g.rotate(-Math.PI / 2); g.fillText(fmtM(room.boxL), 0, 0); g.restore();
+  // Ölçek çubuğu 1 m
+  g.fillStyle = "#edf6ff"; g.fillRect(20, S - 24, sc, 4); g.font = "12px system-ui"; g.textAlign = "left"; g.fillText("1 m", 24 + sc, S - 18);
+}
+
+/* ---- Dışa aktarma / kayıt ---- */
+function reportOf() {
+  const r = current.room, round = (v) => Math.round(v * 1000) / 1000;
+  return {
+    app: "RoomScan 3D", date: current.date, points: current.cloud.count, voxel_m: current.meta.voxel,
+    room: r.ok ? { length_m: round(r.length), width_m: round(r.width), height_m: round(r.height), ceiling_detected: r.ceilingDetected,
+      floor_box_area_m2: round(r.boxArea), scanned_floor_area_m2: round(r.measuredFloorArea), volume_m3: round(r.volume) } : null,
+    measurements_m: (current.meta.measures || []).map((m) => round(m.d)),
+    coordinate_system: "WebXR local: metre, +Y yukarı (yerçekimine ters)",
+  };
+}
+function plyBuffer() { return C.writePLY(current.cloud, "RoomScan 3D\nreport " + JSON.stringify(reportOf())); }
+function download(name, data, type) {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([data], { type })); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+const baseName = () => "oda_" + (($("#scanName").value || "").trim().replace(/[^\p{L}\p{N}_-]+/gu, "_") || new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-"));
+$("#dlPly").onclick = () => download(baseName() + ".ply", plyBuffer(), "application/octet-stream");
+$("#dlReport").onclick = () => download(baseName() + ".json", JSON.stringify(reportOf(), null, 2), "application/json");
+$("#saveServer").onclick = async () => {
+  const btn = $("#saveServer"); btn.disabled = true; log("Sunucuya gönderiliyor…");
+  try {
+    const r = await fetch("/api/scan?name=" + encodeURIComponent($("#scanName").value || ""), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: plyBuffer() });
+    const j = await r.json(); if (!j.ok) throw new Error(j.error);
+    log("Kaydedildi: " + j.file + " · " + (j.bytes / 1048576).toFixed(1) + " MB"); loadScanList();
+  } catch (e) { log("Sunucuya kaydedilemedi (" + e.message + "). Bunun yerine 'PLY indir'i kullan."); btn.disabled = false; }
+};
+$("#back").onclick = () => show("#home");
+
+function cloudReport(comments) {
+  const c = (comments || []).find((x) => x.startsWith("report "));
+  try { return c ? JSON.parse(c.slice(7)) : null; } catch { return null; }
+}
+async function openPLY(buf, meta) {
+  try {
+    const cloud = C.parsePLY(buf);
+    const rep = cloudReport(cloud.comments);
+    openResult(cloud, Object.assign({ voxel: rep?.voxel_m || 0.03, measures: [] }, meta));
+  } catch (e) { alert("PLY okunamadı: " + e.message); }
+}
+$("#plyFile").onchange = async (e) => { const f = e.target.files[0]; if (f) openPLY(await f.arrayBuffer(), { title: f.name, source: "file" }); e.target.value = ""; };
+
+async function loadScanList() {
+  const ul = $("#scanList");
+  try {
+    const r = await fetch("/api/scans"); const j = await r.json(); if (!j.ok) throw new Error(j.error);
+    if (!j.scans.length) { ul.innerHTML = '<li class="small">Henüz kayıtlı tarama yok.</li>'; return; }
+    ul.innerHTML = "";
+    for (const s of j.scans) {
+      const li = document.createElement("li");
+      li.innerHTML = `<span>${s.file.replace("scans/", "")}<br><span class="small">${new Date(s.mtime).toLocaleString("tr-TR")} · ${(s.bytes / 1048576).toFixed(1)} MB</span></span>`;
+      const b = document.createElement("button"); b.className = "btn"; b.textContent = "Aç";
+      b.onclick = async () => { b.disabled = true; try { const r = await fetch(s.file); openPLY(await r.arrayBuffer(), { title: s.file.replace("scans/", ""), source: "server", file: s.file }); } finally { b.disabled = false; } };
+      li.appendChild(b); ul.appendChild(li);
+    }
+  } catch { ul.innerHTML = '<li class="small">Sunucuya ulaşılamadı (<code>node server.js</code> çalışıyor mu?).</li>'; }
+}
+$("#refreshScans").onclick = loadScanList;
+
+/* =====================================================================
+   FOTOĞRAF MODU (fotogrametri için kare toplama)
+   ===================================================================== */
+let pStream = null, pTimer = 0, pCount = 0;
+$("#openPhoto").onclick = () => show("#photo");
+$("#pStart").onclick = async () => {
+  try {
+    pStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    $("#video").srcObject = pStream; await $("#video").play();
+    $("#pStart").disabled = true; $("#pSnap").disabled = false; $("#pAuto").disabled = false;
+  } catch (e) { $("#pLog").textContent = "Kamera açılamadı: " + e.message; }
+};
+async function pSnap() {
+  const v = $("#video"); if (!v.videoWidth) return;
+  const c = document.createElement("canvas"); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext("2d").drawImage(v, 0, 0);
+  try {
+    const r = await fetch("/api/capture", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image: c.toDataURL("image/jpeg", 0.92) }) });
+    const j = await r.json(); if (!j.ok) throw new Error(j.error);
+    pCount++; $("#photoCount").textContent = pCount + " kare"; $("#pLog").textContent = "Kaydedildi: " + j.file;
+  } catch (e) { $("#pLog").textContent = "Kaydedilemedi: " + e.message; }
+}
+$("#pSnap").onclick = pSnap;
+$("#pAuto").onclick = () => {
+  if (pTimer) { clearInterval(pTimer); pTimer = 0; } else pTimer = setInterval(pSnap, 1000);
+  $("#pAuto").classList.toggle("on", !!pTimer);
+};
+$("#pBack").onclick = () => {
+  if (pTimer) { clearInterval(pTimer); pTimer = 0; $("#pAuto").classList.remove("on"); }
+  if (pStream) pStream.getTracks().forEach((t) => t.stop()); pStream = null;
+  $("#pStart").disabled = false; $("#pSnap").disabled = true; $("#pAuto").disabled = true;
+  show("#home");
+};
+
+$("#startAR").onclick = startAR;
+checkSupport(); loadScanList();
+</script>
+</body></html>
