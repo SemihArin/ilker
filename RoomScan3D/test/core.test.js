@@ -200,4 +200,11 @@ function run(cfg, pitches, voxel) {
   // (uygulama bu durumda "tavanı ve duvarların üstünü tara" uyarısı verir)
   near(r.area, 16.8, 0.9, "tavansız alan (düşük doğruluk modu)");
 }
+// Canlı önizleme: artımlı blok mesh'i, tam mesh ile aynı üçgenleri vermeli (blok sınırında çatlak yok)
+{
+  const pv = vol.previewMesh(), full = vol.extractMesh({ clean: false });
+  assert.strictEqual(pv.tcount, full.tcount, "önizleme mesh'i tam mesh ile aynı olmalı");
+  assert.strictEqual(vol.previewMesh().remeshed, 0, "değişiklik yoksa yeniden mesh yok");
+  console.log(`✓ canlı önizleme: ${pv.tcount} üçgen, tam mesh ile aynı`);
+}
 console.log("TÜM ÇEKİRDEK TESTLERİ GEÇTİ");

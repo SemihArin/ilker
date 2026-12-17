@@ -126,6 +126,8 @@
           }
         }
       }
+      if (!this._dirty) this._dirty = new Set();
+      for (const b of touched) this._dirty.add(b);
       // 1b) Kenar (uçan piksel) maskesi: komşusuyla derinlik farkı büyük olan pikseller ön/arka plan
       // karışımıdır (ToF/stereo sensörlerin hepsinde) → güncellemeye katılmaz.
       let edge = null;
@@ -256,10 +258,30 @@
       const nb = new Array(8);
       const CORN = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]];
       const EDGES = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
-      for (const b of this.blocks.values()) {
+      // Artımlı (önizleme) kip: opts.blocks verilirse yalnızca o bloklar; yüz bağlantısı için −x/−y/−z
+      // komşu blokların yalnızca sınır katmanındaki hücreleri de köşe üretir (yüz üretmez).
+      let work;
+      const own = opts.blocks ? new Set(opts.blocks) : null;
+      if (own) {
+        const m = new Map();
+        for (const b of own) {
+          m.set(b, null);
+          for (let c = 1; c < 8; c++) {
+            const dx = -(c & 1), dy = -((c >> 1) & 1), dz = -((c >> 2) & 1);
+            const n2 = this._block(b.bx + dx, b.by + dy, b.bz + dz, false);
+            if (n2 && !own.has(n2)) { const prev = m.get(n2); m.set(n2, prev === undefined ? [[dx, dy, dz]] : prev ? prev.concat([[dx, dy, dz]]) : null); }
+          }
+        }
+        work = m;
+      } else work = new Map([...this.blocks.values()].map((b) => [b, null]));
+      const W8 = opts.weights ? [] : null;
+      const cellOwner = [], triOwner = own ? [] : null;
+      for (const [b, edgeOnly] of work) {
         // komşu bloklar (+x, +y, +z birleşimleri)
         for (let c = 0; c < 8; c++) nb[c] = c === 0 ? b : this._block(b.bx + (c & 1), b.by + ((c >> 1) & 1), b.bz + ((c >> 2) & 1), false);
+        const isOwn = !own || own.has(b);
         for (let z = 0; z < B; z++) for (let y = 0; y < B; y++) for (let x = 0; x < B; x++) {
+          if (edgeOnly && !edgeOnly.some(([dx, dy, dz]) => (!dx || x === B - 1) && (!dy || y === B - 1) && (!dz || z === B - 1))) continue;
           let ok = true, neg = 0;
           for (let c = 0; c < 8 && ok; c++) {
             let X = x + CORN[c][0], Y = y + CORN[c][1], Z = z + CORN[c][2], s = 0;
@@ -298,7 +320,8 @@
           P.push((gx + 0.5 + sx / cnt) * vs, (gy + 0.5 + sy / cnt) * vs, (gz + 0.5 + sz / cnt) * vs);
           N.push(nxg / nl, nyg / nl, nzg / nl);
           Cl.push(r / cnt, g / cnt, bl / cnt);
-          cells.push(gx, gy, gz, val[0], val[1], val[2], val[4]);
+          if (W8) W8.push(Math.min(wt[0], wt[1], wt[2], wt[3], wt[4], wt[5], wt[6], wt[7]));
+          if (isOwn) { cells.push(gx, gy, gz, val[0], val[1], val[2], val[4]); if (own) cellOwner.push(b); }
         }
       }
       // Yüzler: hücrenin alt köşesinden çıkan +x, +y, +z kenarları
@@ -312,8 +335,11 @@
         const wx = P[c * 3] - ax, wy = P[c * 3 + 1] - ay, wz = P[c * 3 + 2] - az;
         const cr = [uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx][axis];
         if ((cr > 0) === positive) I.push(a, b, c, a, c, d); else I.push(a, c, b, a, d, c);
+        if (triOwner) triOwner.push(curOwner, curOwner);
       };
+      let curOwner = null;
       for (let k = 0; k < cells.length; k += 7) {
+        if (triOwner) curOwner = cellOwner[k / 7];
         const gx = cells[k], gy = cells[k + 1], gz = cells[k + 2], v0 = cells[k + 3], vx = cells[k + 4], vy = cells[k + 5], vz = cells[k + 6];
         // +x kenarı: (gx,gy,gz)-(gx+1,gy,gz); paylaşan hücreler y,z yönünde -1
         if ((v0 < 0) !== (vx < 0)) quad(get(gx, gy, gz), get(gx, gy - 1, gz), get(gx, gy - 1, gz - 1), get(gx, gy, gz - 1), 0, vx > v0);
@@ -325,8 +351,59 @@
         col: Uint8Array.from(Cl, (c) => Math.max(0, Math.min(255, Math.round(c)))),
         idx: Uint32Array.from(I), vcount: P.length / 3, tcount: I.length / 3,
       };
-      if (opts.clean !== false) mesh = removeSmallComponents(mesh, opts.minComponent);
+      if (W8) mesh.wgt = Float32Array.from(W8);
+      if (triOwner) mesh.triOwner = triOwner;
+      if (opts.clean !== false && !own) mesh = removeSmallComponents(mesh, opts.minComponent);
       return mesh;
+    }
+
+    // Canlı önizleme mesh'i: blok başına parça önbelleği; yalnızca son çağrıdan beri değişen bloklar
+    // (ve köşe/yüz paylaşan −x/−y/−z komşuları) yeniden mesh'lenir. Renk: kamera; az gözlenen yüzey turuncu.
+    previewMesh(opts = {}) {
+      if (!this._chunks) this._chunks = new Map();
+      const dirty = this._dirty || new Set();
+      const redo = new Set();
+      for (const b of dirty) {
+        redo.add(b);
+        for (let c = 1; c < 8; c++) { const n2 = this._block(b.bx - (c & 1), b.by - ((c >> 1) & 1), b.bz - ((c >> 2) & 1), false); if (n2) redo.add(n2); }
+      }
+      this._dirty = new Set();
+      const good = opts.goodWeight || 1.2;
+      for (const b of redo) this._chunks.delete(b);
+      if (redo.size) {
+        const m = this.extractMesh({ blocks: [...redo], clean: false, weights: true, minWeight: opts.minWeight ?? 0.5 });
+        // üçgenleri sahip bloğa göre grupla; her grup kendi köşe dizisini alır
+        const groups = new Map();
+        for (let t = 0; t < m.tcount; t++) { const o = m.triOwner[t]; let g = groups.get(o); if (!g) groups.set(o, (g = [])); g.push(t); }
+        const map = new Int32Array(m.vcount).fill(-1);
+        for (const [blk, tris] of groups) {
+          let nv = 0; const order = [];
+          for (const t of tris) for (let k = 0; k < 3; k++) { const v = m.idx[t * 3 + k]; if (map[v] < 0) { map[v] = nv++; order.push(v); } }
+          const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), col = new Uint8Array(nv * 3), idx = new Uint32Array(tris.length * 3);
+          for (let j = 0; j < nv; j++) {
+            const i = order[j];
+            for (let k = 0; k < 3; k++) { pos[j * 3 + k] = m.pos[i * 3 + k]; nor[j * 3 + k] = m.nor[i * 3 + k]; }
+            // güven: az gözlenen yüzey turuncuya karışır
+            const f = Math.max(0, Math.min(1, (m.wgt[i] - 0.5) / (good - 0.5)));
+            const r0 = m.col[i * 3], g0 = m.col[i * 3 + 1], b0 = m.col[i * 3 + 2];
+            const lit = r0 + g0 + b0 > 15;
+            col[j * 3] = (lit ? r0 : 190) * f + 255 * (1 - f); col[j * 3 + 1] = (lit ? g0 : 200) * f + 140 * (1 - f); col[j * 3 + 2] = (lit ? b0 : 215) * f + 30 * (1 - f);
+          }
+          tris.forEach((t, q) => { for (let k = 0; k < 3; k++) idx[q * 3 + k] = map[m.idx[t * 3 + k]]; });
+          for (const v of order) map[v] = -1;
+          this._chunks.set(blk, { pos, nor, col, idx });
+        }
+      }
+      let nv = 0, ni = 0;
+      for (const c of this._chunks.values()) { nv += c.pos.length / 3; ni += c.idx.length; }
+      const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), col = new Uint8Array(nv * 3), idx = new Uint32Array(ni);
+      let ov = 0, oi = 0;
+      for (const c of this._chunks.values()) {
+        pos.set(c.pos, ov * 3); nor.set(c.nor, ov * 3); col.set(c.col, ov * 3);
+        for (let i = 0; i < c.idx.length; i++) idx[oi + i] = c.idx[i] + ov;
+        ov += c.pos.length / 3; oi += c.idx.length;
+      }
+      return { pos, nor, col, idx, vcount: nv, tcount: ni / 3, remeshed: redo.size };
     }
   }
 

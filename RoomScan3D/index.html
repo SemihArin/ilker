@@ -86,7 +86,7 @@ table.walls td:last-child{color:var(--muted)}
   <div class="panel">
     <div class="head">Nasıl taranır?</div>
     <div class="body">
-      1. <b>AR ile odayı tara</b>'ya bas. Telefonu yavaşça gezdir; takip "iyi" olunca yüzeyler renkli noktalarla dolmaya başlar.<br>
+      1. <b>AR ile odayı tara</b>'ya bas. Telefonu yavaşça gezdir; takip "iyi" olunca taranan yüzeyler kameranın üstünde canlı olarak belirir. <b>Turuncu</b> yüzey az gözlenmiştir: oraya biraz daha yakından ve farklı açıdan bak.<br>
       2. Odanın ortasında <b>yavaşça</b> kendi etrafında dön: önce göğüs hizası, sonra <b>zemine</b>, sonra <b>duvarların üstüne ve tavana</b>. Üstteki rozetler (Zemin / Üst duvar / Tavan) yeşil olana kadar devam et.<br>
       3. Köşeli (L) odalarda her bölümün ortasına git ve orada da dön. Telefonu yüzeylere 1–3 m mesafede tut.<br>
       4. <b>Ölç</b> ile iki nokta arası mesafe ölçebilirsin. <b>Bitir</b> → 3D mesh, oda ölçüleri, duvar uzunlukları ve kat planı.<br>
@@ -170,7 +170,7 @@ table.walls td:last-child{color:var(--muted)}
   <div class="actions" id="arActions">
     <button class="btn" id="arPause">Duraklat</button>
     <button class="btn" id="arMeasure">Ölç: A</button>
-    <button class="btn" id="arPreview">Noktalar: açık</button>
+    <button class="btn" id="arPreview">Yüzey: açık</button>
     <button class="btn primary" id="arFinish">Bitir</button>
   </div>
 </div>
@@ -225,6 +225,37 @@ function program(gl, vs, fs) {
 function attrib(gl, prog, name, buf, size) {
   const loc = prog.a[name]; if (loc === undefined) return;
   gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+}
+// Canlı tarama yüzeyi: kamera görüntüsünün üstünde yarı saydam mesh (az gözlenen yer turuncu)
+const LIVE_VS = `attribute vec3 aPos; attribute vec3 aNor; attribute vec3 aCol; uniform mat4 uMVP;
+varying vec3 vCol; varying float vL; void main(){ gl_Position=uMVP*vec4(aPos,1.); vCol=aCol/255.;
+  vL=.6+.4*abs(dot(normalize(aNor),normalize(vec3(.3,.9,.35)))); }`;
+const LIVE_FS = `precision mediump float; varying vec3 vCol; varying float vL; uniform float uAlpha;
+void main(){ gl_FragColor=vec4(vCol*vL,uAlpha); }`;
+function makeLiveMesh(gl) {
+  const u32 = (typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext) || !!gl.getExtension("OES_element_index_uint");
+  const pr = program(gl, LIVE_VS, LIVE_FS), pb = gl.createBuffer(), nb = gl.createBuffer(), cb = gl.createBuffer(), ib = gl.createBuffer();
+  let n = 0;
+  return {
+    set(m) {
+      if (!u32 && m.vcount > 65535) return; // eski cihaz: 16 bit indeks sınırı
+      const col = new Float32Array(m.vcount * 3); for (let i = 0; i < col.length; i++) col[i] = m.col[i];
+      gl.bindBuffer(gl.ARRAY_BUFFER, pb); gl.bufferData(gl.ARRAY_BUFFER, m.pos, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.bufferData(gl.ARRAY_BUFFER, m.nor, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, col, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, u32 ? m.idx : Uint16Array.from(m.idx), gl.DYNAMIC_DRAW);
+      n = m.idx.length;
+    },
+    draw(mvp, alpha) {
+      if (!n) return;
+      gl.useProgram(pr.p); gl.uniformMatrix4fv(pr.u.uMVP, false, mvp); gl.uniform1f(pr.u.uAlpha, alpha);
+      attrib(gl, pr, "aPos", pb, 3); attrib(gl, pr, "aNor", nb, 3); attrib(gl, pr, "aCol", cb, 3);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      gl.drawElements(gl.TRIANGLES, n, u32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, 0);
+      for (const k of ["aNor", "aCol"]) if (pr.a[k] !== undefined) gl.disableVertexAttribArray(pr.a[k]);
+    },
+    get count() { return n / 3; },
+  };
 }
 function makeGL(gl) {
   const pts = program(gl, POINT_VS, POINT_FS), lin = program(gl, LINE_VS, LINE_FS);
@@ -320,7 +351,7 @@ async function startAR() {
   const worker = new Worker("tsdf-worker.js");
   worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range } });
   Object.assign(AR, {
-    session, gl, refSpace, hitSource, binding, worker, r: makeGL(gl), cam: null,
+    session, gl, refSpace, hitSource, binding, worker, r: makeGL(gl), live: makeLiveMesh(gl), cam: null, previewEvery: 1200,
     scanning: true, preview: true, frame: 0, t0: performance.now(), paused: 0, pauseAt: 0,
     lastQ: null, lastT: 0, hit: null, measA: null, measures: [],
     busy: false, sent: 0, skippedStale: 0, lastHash: -1, depthOK: false, cameraOK: false, lastPreview: 0, previewBusy: false,
@@ -339,7 +370,8 @@ function onWorkerMessage(e) {
   if (m.type === "integrated") { AR.busy = false; AR.stats = m; }
   else if (m.type === "preview") {
     AR.previewBusy = false;
-    if (AR.r && AR.session) AR.r.setPoints(m.pos, m.col, m.count);
+    if (AR.live && AR.session && m.mesh) AR.live.set(m.mesh);
+    if (m.ms) AR.previewEvery = Math.max(1200, Math.min(5000, m.ms * 5)); // işçiyi önizlemeyle boğma
     if (m.coverage) { AR.cov = m.coverage; updateCoverage(); }
   } else if (m.type === "mesh") onMesh(m);
   else if (m.type === "error") { console.error(m.error); AR.busy = false; AR.previewBusy = false; if (!$("#busy").classList.contains("hidden")) { $("#busy").classList.add("hidden"); alert("İşleme hatası: " + m.error.split("\n")[0]); } }
@@ -347,7 +379,7 @@ function onWorkerMessage(e) {
 
 function updateARButtons() {
   $("#arPause").textContent = AR.scanning ? "Duraklat" : "Devam et";
-  $("#arPreview").textContent = "Noktalar: " + (AR.preview ? "açık" : "kapalı");
+  $("#arPreview").textContent = "Yüzey: " + (AR.preview ? "açık" : "kapalı");
   $("#arMeasure").textContent = AR.measA ? "Ölç: B" : "Ölç: A";
 }
 $("#arPause").onclick = () => {
@@ -476,7 +508,7 @@ function onXRFrame(t, frame) {
 
     // Önizleme ve kapsama (her ~1.2 sn)
     const now = performance.now();
-    if (AR.preview && !AR.previewBusy && now - AR.lastPreview > 1200 && AR.sent) {
+    if (AR.preview && !AR.previewBusy && now - AR.lastPreview > AR.previewEvery && AR.sent) {
       AR.previewBusy = true; AR.lastPreview = now;
       AR.covTick = (AR.covTick || 0) + 1;
       AR.worker.postMessage({ type: "preview", coverage: AR.covTick % 3 === 1 });
@@ -499,7 +531,7 @@ function onXRFrame(t, frame) {
     gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     const mvp = C.mul4(view.projectionMatrix, view.transform.inverse.matrix);
-    if (AR.preview) AR.r.drawPoints(mvp, settings.voxel * view.projectionMatrix[5] * vp.height * 0.5, 0.8);
+    if (AR.preview) AR.live.draw(mvp, 0.62);
     const lines = [];
     for (const m of AR.measures) lines.push(...m.a, ...m.b);
     if (AR.measA && AR.hit) lines.push(...AR.measA, ...AR.hit);

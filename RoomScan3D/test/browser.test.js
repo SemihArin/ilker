@@ -88,6 +88,26 @@ function mockXR(REPEAT) {
   const stat = await page.evaluate(() => ({ sent: AR.sent, stale: AR.skippedStale, frames: AR.stats.frames, chips: ["#cFloor", "#cWall", "#cCeil"].map((s) => document.querySelector(s).className) })); // eslint-disable-line no-undef
   console.log("AR:", stat);
   assert(stat.stale > 50, "bayat derinlik kareleri atlanmalı");
+  const liveTris = await page.evaluate(() => AR.live.count); // eslint-disable-line no-undef
+  console.log("Canlı yüzey üçgeni:", liveTris);
+  assert(liveTris > 5000, "tarama sırasında canlı yüzey mesh'i gösterilmeli");
+  // canlı mesh'i birkaç kare çiz, WebGL hatası olmamalı ve çizim örnekleri gerçekten boyanmalı
+  const glCheck = await page.evaluate(() => { /* eslint-disable no-undef */
+    const gl = AR.gl; gl.getError();
+    const fb = gl.createFramebuffer(), tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 64, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.viewport(0, 0, 64, 64); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.disable(gl.DEPTH_TEST);
+    const P = C.perspective(1.2, 1, 0.05, 50), V = C.lookAt([0, 6, 0.01], [0, -1, 0], [0, 1, 0]);
+    AR.live.draw(C.mul4(P, V), 1);
+    const px = new Uint8Array(64 * 64 * 4); gl.readPixels(0, 0, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let lit = 0; for (let i = 3; i < px.length; i += 4) if (px[i] > 0) lit++;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { err: gl.getError(), lit };
+  });
+  console.log("Canlı mesh çizimi:", glCheck);
+  assert.strictEqual(glCheck.err, 0, "WebGL hatası");
+  assert(glCheck.lit > 200, "canlı mesh piksel boyamalı");
   assert(stat.frames > 100, "yeterli kare birleştirilmeli");
   assert(stat.chips.every((c) => c.includes("ok")), "kapsama rozetleri tamamlanmalı: " + stat.chips);
 

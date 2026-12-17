@@ -22,6 +22,7 @@ kat planı ve JSON rapor olarak dışa aktarılır.
 | Açıklık türü | Duvar hattı boyunca her 5 cm'de 32 kutulu dikey yüzey profili: orta bant boş + altta denizlik + üstte lento → **pencere**; zeminden açık + lento + ötesi görülüyor → **kapı**; lentosuz → **açıklık**; ötesi görülmüyor → **görünmeyen** (mobilya arkası ya da taranmamış). Belirsiz boşluk pencere sayılmaz. | |
 | Kenar filtresi | Komşusuyla derinlik farkı büyük pikseller (ön/arka plan karışımı, "uçan piksel") füzyona katılmaz. | |
 | Yönlendirme | Taramada **Zemin / Üst duvar / Tavan** kapsama rozetleri ve ipuçları gösterilir. | RoomPlan tarzı kullanıcı yönlendirmesi |
+| Canlı yüzey | Tarama sırasında taranan yüzey, kamera görüntüsünün üstünde yarı saydam **mesh** olarak görünür. Az gözlenen yerler **turuncu**, delikler taranmamış yerlerdir. Mesh artımlıdır: yalnızca değişen 8³ bloklar yeniden üretilir, sonuç tam mesh ile üçgeni üçgenine aynıdır (çatlaksız). | Polycam / RoomPlan canlı kapsama gösterimi |
 
 ### Doğrulama
 
@@ -47,6 +48,11 @@ kare doğrulama için ayrıldı):
 - **Kapsama:** ölçülen noktaların %98'i mesh'te karşılık buluyor.
 - **Oda düzeni:** gerçek ofiste 2,94 m tavan ve ~21 m² taban çıkıyor. Bu kayıtta referans oda ölçüsü olmadığı için
   alan doğrulanamadı; yalnızca görünen duvar kabuğuyla uyumlu.
+- **Denenip çıkarılan: konum düzeltme.** ARCore kaymasına karşı her kareyi modele hizalayan, kayma yönü
+  farkındalıklı 4 serbestlik dereceli SDF hizalaması (Bylow 2013; Zhang 2016) yazıldı. Sentetik kaymada yüzey
+  hatasını 199 mm'den 33 mm'ye indirdi, ama gerçek Kinect verisinde kayma yokken konumu 12–14 cm bozdu (boş alan
+  ihlali %5 → %23–26). Gerçek sensör bozulmalarına dayanıklı olmadığı için uygulamaya konmadı. Telefonda
+  kayma ARCore'un kendi döngü kapatmasına bırakıldı.
 - **Bulunan ve düzeltilen hatalar:** gerçek sensör tavana yakın duvarı çok az gördüğü için yalnızca tavan altı şeridine
   dayanan eski sürüm odayı 90 m² buluyordu. Bu düzeltildi; uzun mobilyaların duvar sayılması da yönlü mobilya
   ayıklamasıyla azaldı.

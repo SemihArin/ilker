@@ -13,9 +13,11 @@ self.onmessage = (e) => {
       const r = vol.integrate(m.frame);
       self.postMessage({ type: "integrated", ms: performance.now() - t0, blocks: vol.blockCount, mem: vol.memoryMB, frames: vol.frames, touched: r.blocks });
     } else if (m.type === "preview") {
-      const p = vol.surfacePoints();
+      const t0 = performance.now();
+      const mesh = vol.previewMesh();
       const cov = m.coverage ? vol.coverage() : null;
-      self.postMessage({ type: "preview", pos: p.pos, col: p.col, count: p.count, coverage: cov }, [p.pos.buffer, p.col.buffer]);
+      self.postMessage({ type: "preview", mesh, coverage: cov, ms: performance.now() - t0 },
+        [mesh.pos.buffer, mesh.nor.buffer, mesh.col.buffer, mesh.idx.buffer]);
     } else if (m.type === "finish") {
       const t0 = performance.now();
       const mesh = vol.extractMesh({ minWeight: m.minWeight });
