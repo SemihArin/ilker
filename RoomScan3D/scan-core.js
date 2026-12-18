@@ -190,6 +190,31 @@
       return { blocks: touched.length, voxels: updated };
     }
 
+    // Üç doğrusal SDF örnekleyici (metre). 8 köşenin hepsi en az minW ağırlıkla gözlenmiş olmalı; yoksa NaN.
+    // grad verilirse birim olmayan gradyan (∂SDF/∂x) yazılır: serbest alana bakan yüzey normali.
+    sdfAt(x, y, z, grad, minW = 1) {
+      const vs = this.voxel, gx = x / vs - 0.5, gy = y / vs - 0.5, gz = z / vs - 0.5;
+      const ix = Math.floor(gx), iy = Math.floor(gy), iz = Math.floor(gz), fx = gx - ix, fy = gy - iy, fz = gz - iz;
+      const v = this._c8 || (this._c8 = new Float32Array(8));
+      let cb = null, cbx = 1e9, cby = 1e9, cbz = 1e9;
+      for (let k = 0; k < 8; k++) {
+        const X = ix + (k & 1), Y = iy + ((k >> 1) & 1), Z = iz + (k >> 2), bx = X >> 3, by = Y >> 3, bz = Z >> 3;
+        if (bx !== cbx || by !== cby || bz !== cbz) { cb = this.blocks.get(key3(bx, by, bz)); cbx = bx; cby = by; cbz = bz; }
+        if (!cb) return NaN;
+        const i = ((Z & 7) * B + (Y & 7)) * B + (X & 7);
+        if (cb.w[i] < minW) return NaN;
+        v[k] = cb.t[i];
+      }
+      const c00 = v[0] + (v[1] - v[0]) * fx, c10 = v[2] + (v[3] - v[2]) * fx, c01 = v[4] + (v[5] - v[4]) * fx, c11 = v[6] + (v[7] - v[6]) * fx;
+      const c0 = c00 + (c10 - c00) * fy, c1 = c01 + (c11 - c01) * fy;
+      if (grad) {
+        grad[0] = (v[1] - v[0]) * (1 - fy) * (1 - fz) + (v[3] - v[2]) * fy * (1 - fz) + (v[5] - v[4]) * (1 - fy) * fz + (v[7] - v[6]) * fy * fz;
+        grad[1] = (c10 - c00) * (1 - fz) + (c11 - c01) * fz;
+        grad[2] = c1 - c0;
+      }
+      return (c0 + (c1 - c0) * fz) * this.trunc;
+    }
+
     // AR önizlemesi: yüzeye yakın, doğrulanmış voksel merkezleri
     surfacePoints(maxAbs = 0.35, minW = 1.5) {
       let n = 0;
@@ -1492,9 +1517,314 @@
     return { pos: new Float32Array(pos), nor: new Float32Array(nor), col: new Uint8Array(col.map((x) => Math.max(0, Math.min(255, Math.round(x))))), idx: new Uint32Array(idx), vcount, tcount: idx.length / 3 };
   }
 
+
+  /* ================================================================
+     Renkli yüzey splatları (surfel / 2D Gaussian)
+     ----------------------------------------------------------------
+     FeedForward/LingBot-Map hattı: video → kamera pozları + yoğun derinlik → 3D Gaussian'lar.
+     Telefonda bu ağlar çalışamaz; pozlar ve metrik derinlik zaten ARCore'dan gelir. Burada:
+       1) Her anahtar karenin (yüksek çözünürlüklü kamera görüntüsü) pikselinden ışın atılır,
+          ham derinlikle başlanır ve birleştirilmiş TSDF'nin sıfır yüzeyine küre izlemeyle oturtulur
+          (gürültüsüz geometri + keskin renk; Newcombe 2011 ışın izleme, Whelan 2015 surfel).
+       2) Aynı yüzey hücresine düşen örnekler en iyi görüşe ağırlık veren biçimde birleşir:
+          w = (cosθ / max(1, d))⁴ · keskinlik  → önden, yakından, net karelerin rengi baskın.
+       3) Her splat yüzeye teğet, normal yönünde ince bir Gaussian'dır (2DGS biçimi).
+     ================================================================ */
+  // Akışlı kurucu: anahtar kareler tek tek eklenir (telefonda hepsinin görüntüsü aynı anda bellekte durmaz)
+  function SplatBuilder(vol, opts = {}) {
+    const h = opts.cell || 0.015;          // yüzey örnek aralığı (m)
+    const stride = opts.stride || 2;       // anahtar karede piksel adımı
+    const minCos = opts.minCos ?? 0.2, maxD = opts.maxDepth || vol.maxDepth, minW = opts.minWeight ?? 1;
+    const ih = 1 / h, cells = new Map();
+    let n = 0, cap = 1 << 16;
+    let P = new Float64Array(cap * 3), Cc = new Float64Array(cap * 3), N = new Float64Array(cap * 3), Wt = new Float64Array(cap), Hit = new Uint16Array(cap);
+    const grow = () => {
+      cap *= 2;
+      const g = (a, k) => { const b = new a.constructor(cap * k); b.set(a); return b; };
+      P = g(P, 3); Cc = g(Cc, 3); N = g(N, 3); Wt = g(Wt, 1); Hit = g(Hit, 1);
+    };
+    const p = [0, 0, 0], g = [0, 0, 0];
+    let rays = 0, hits = 0;
+    const add = (kf) => {
+      const { depth, W, H, T, P: Pm, M, color, CW, CH } = kf, flip = !!kf.colorFlip;
+      const sharp = kf.sharpness ?? 1;
+      const ox = M[12], oy = M[13], oz = M[14];
+      for (let cy = 0; cy < CH; cy += stride) for (let cx = 0; cx < CW; cx += stride) {
+        const nx = (cx + 0.5) / CW, ny = flip ? (cy + 0.5) / CH : 1 - (cy + 0.5) / CH;
+        // ham derinlik: en yakın piksel (kenar karışımını önlemek için doğrusal değil)
+        const u = T[0] * nx + T[4] * ny + T[12], v = T[1] * nx + T[5] * ny + T[13];
+        const dc = Math.floor(u * W), dr = Math.floor(v * H);
+        if (dc < 0 || dc >= W || dr < 0 || dr >= H) continue;
+        const d = depth[dr * W + dc];
+        if (!(d > vol.minDepth && d < maxD)) continue;
+        rays++;
+        unprojectToView(Pm, nx, ny, d, p);
+        const vl = Math.hypot(p[0], p[1], p[2]);
+        // dünya ışını
+        const vx = p[0] / vl, vy = p[1] / vl, vz = p[2] / vl;
+        const dx = M[0] * vx + M[4] * vy + M[8] * vz, dy = M[1] * vx + M[5] * vy + M[9] * vz, dz = M[2] * vx + M[6] * vy + M[10] * vz;
+        let t = vl, s = NaN, ok = false;
+        for (let it = 0; it < 10; it++) {
+          s = vol.sdfAt(ox + dx * t, oy + dy * t, oz + dz * t, null, minW);
+          if (s !== s) break;
+          if (Math.abs(s) < 0.0015) { ok = true; break; }
+          t += s * 0.9;
+          if (t < vol.minDepth || t > maxD + 0.3) break;
+        }
+        if (!ok) continue;
+        const X = ox + dx * t, Y = oy + dy * t, Z = oz + dz * t;
+        if (vol.sdfAt(X, Y, Z, g, minW) !== vol.sdfAt(X, Y, Z, g, minW)) continue;
+        const gl = Math.hypot(g[0], g[1], g[2]); if (gl < 1e-6) continue;
+        const gx = g[0] / gl, gy = g[1] / gl, gz = g[2] / gl;
+        const cos = -(gx * dx + gy * dy + gz * dz);
+        if (cos < minCos) continue;
+        hits++;
+        const q = cos / Math.max(1, t), w = q * q * q * q * sharp;
+        const o = (cy * CW + cx) * 4;
+        const k = key3(Math.floor(X * ih), Math.floor(Y * ih), Math.floor(Z * ih));
+        let i = cells.get(k);
+        if (i === undefined) { if (n >= cap) grow(); i = n++; cells.set(k, i); }
+        Wt[i] += w; Hit[i] = Math.min(65535, Hit[i] + 1);
+        P[i * 3] += X * w; P[i * 3 + 1] += Y * w; P[i * 3 + 2] += Z * w;
+        N[i * 3] += gx * w; N[i * 3 + 1] += gy * w; N[i * 3 + 2] += gz * w;
+        Cc[i * 3] += color[o] * w; Cc[i * 3 + 1] += color[o + 1] * w; Cc[i * 3 + 2] += color[o + 2] * w;
+      }
+    };
+    const result = () => {
+    const minHits = opts.minHits ?? 2; // tek ışınla görülen hücre: büyük olasılıkla gürültü
+    let m = 0;
+    for (let i = 0; i < n; i++) if (Wt[i] > 0 && Hit[i] >= minHits) m++;
+    const pos = new Float32Array(m * 3), nor = new Float32Array(m * 3), col = new Uint8Array(m * 3);
+    let j = 0;
+    for (let i = 0; i < n; i++) {
+      const w = Wt[i]; if (!(w > 0) || Hit[i] < minHits) continue;
+      for (let a = 0; a < 3; a++) { pos[j * 3 + a] = P[i * 3 + a] / w; col[j * 3 + a] = Math.max(0, Math.min(255, Math.round(Cc[i * 3 + a] / w))); }
+      const nl = Math.hypot(N[i * 3], N[i * 3 + 1], N[i * 3 + 2]) || 1;
+      for (let a = 0; a < 3; a++) nor[j * 3 + a] = N[i * 3 + a] / nl;
+      j++;
+    }
+    return { pos, nor, col, count: m, radius: h * 1.15, cell: h, rays, hits }; // örnekler hücre içinde rastgele: boşluksuz kaplama için örtüşmeli
+    };
+    return { add, result, get count() { return n; } };
+  }
+  function buildSplats(vol, keyframes, opts = {}) {
+    const b = SplatBuilder(vol, opts);
+    for (const kf of keyframes) b.add(kf);
+    return b.result();
+  }
+
+  // Delik doldurma: hiçbir anahtar karede (iyi açıyla) görülmemiş yüzey parçaları mesh köşelerinden (voksel rengi)
+  // splat alır; böylece fotogerçekçi görünümde siyah boşluk kalmaz. Dolgu splatları daha büyük ve kaba renklidir.
+  function fillSplatHoles(sp, mesh, voxel) {
+    const c = sp.cell || voxel * 0.5, ic = 1 / c, occ = new Set(); // ±1 hücre: köşenin ~2 cm çevresinde splat yoksa doldur
+    for (let i = 0; i < sp.count; i++) occ.add(key3(Math.floor(sp.pos[i * 3] * ic), Math.floor(sp.pos[i * 3 + 1] * ic), Math.floor(sp.pos[i * 3 + 2] * ic)));
+    const add = [];
+    for (let v = 0; v < mesh.vcount; v++) {
+      const x = Math.floor(mesh.pos[v * 3] * ic), y = Math.floor(mesh.pos[v * 3 + 1] * ic), z = Math.floor(mesh.pos[v * 3 + 2] * ic);
+      let hit = false;
+      for (let dz = -1; dz <= 1 && !hit; dz++) for (let dy = -1; dy <= 1 && !hit; dy++) for (let dx = -1; dx <= 1 && !hit; dx++) if (occ.has(key3(x + dx, y + dy, z + dz))) hit = true;
+      if (!hit) add.push(v);
+    }
+    const n = sp.count + add.length, pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Uint8Array(n * 3), rad = new Float32Array(n);
+    pos.set(sp.pos); nor.set(sp.nor); col.set(sp.col); rad.fill(sp.radius, 0, sp.count);
+    add.forEach((v, k) => {
+      const j = sp.count + k;
+      for (let a = 0; a < 3; a++) { pos[j * 3 + a] = mesh.pos[v * 3 + a]; nor[j * 3 + a] = mesh.nor[v * 3 + a]; col[j * 3 + a] = mesh.col[v * 3 + a]; }
+      rad[j] = voxel * 1.0;
+    });
+    return Object.assign({}, sp, { pos, nor, col, rad, count: n, filled: add.length });
+  }
+
+  // Anahtar kare yoksa: mesh köşelerinden splat (voksel rengi)
+  function splatsFromMesh(mesh, cell) {
+    return { pos: mesh.pos, nor: mesh.nor, col: mesh.col, count: mesh.vcount, radius: (cell || 0.03) * 0.85, cell: cell || 0.03, fromMesh: true };
+  }
+
+  // Dünya (WebXR, Y yukarı) → COLMAP/3DGS alışkanlığı (Y aşağı, Z ileri): X ekseni etrafında 180°
+  const toCV = (x, y, z) => [x, -y, -z];
+
+  // Standart 3D Gaussian Splatting PLY (Kerbl 2023): SuperSplat, LichtFeld Studio, gsplat görüntüleyicileri açar.
+  // Her splat: normale teğet disk (iki eksen = yarıçap, normal ekseni çok ince), SH yalnızca DC.
+  function writeSplatPLY(sp, opts = {}) {
+    const n = sp.count, yDown = opts.yDown !== false;
+    const props = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"];
+    const hdr = "ply\nformat binary_little_endian 1.0\ncomment RoomScan3D yuzey splatlari (metre)\n" +
+      `element vertex ${n}\n` + props.map((p) => "property float " + p + "\n").join("") + "end_header\n";
+    const hb = new TextEncoder().encode(hdr);
+    const f = new Float32Array(n * props.length);
+    const SH0 = 0.28209479177387814, r = sp.radius || 0.01;
+    const opac = Math.log(0.97 / 0.03);
+    for (let i = 0, o = 0; i < n; i++, o += props.length) {
+      const ri = sp.rad ? sp.rad[i] : r, sTan = Math.log(ri * 0.6), sNor = Math.log(ri * 0.05);
+      let [x, y, z] = [sp.pos[i * 3], sp.pos[i * 3 + 1], sp.pos[i * 3 + 2]];
+      let [a, b, c] = [sp.nor[i * 3], sp.nor[i * 3 + 1], sp.nor[i * 3 + 2]];
+      if (yDown) { [x, y, z] = toCV(x, y, z); [a, b, c] = toCV(a, b, c); }
+      f[o] = x; f[o + 1] = y; f[o + 2] = z; f[o + 3] = a; f[o + 4] = b; f[o + 5] = c;
+      for (let k = 0; k < 3; k++) f[o + 6 + k] = (sp.col[i * 3 + k] / 255 - 0.5) / SH0;
+      f[o + 9] = opac; f[o + 10] = sTan; f[o + 11] = sTan; f[o + 12] = sNor;
+      // yerel z ekseni → normal: q = (1 + ẑ·n, ẑ × n) normalize (w, x, y, z)
+      let qw = 1 + c, qx = -b, qy = a, qz = 0;
+      if (qw < 1e-6) { qw = 0; qx = 1; qy = 0; qz = 0; }
+      const ql = Math.hypot(qw, qx, qy, qz);
+      f[o + 13] = qw / ql; f[o + 14] = qx / ql; f[o + 15] = qy / ql; f[o + 16] = qz / ql;
+    }
+    const out = new Uint8Array(hb.length + f.byteLength);
+    out.set(hb); out.set(new Uint8Array(f.buffer), hb.length);
+    return out.buffer;
+  }
+
+  // 3DGS PLY → görüntülenebilir splat (renk, normal); kendi dosyalarımızı yeniden açmak için
+  function parseSplatPLY(arrayBuffer) {
+    const bytes = new Uint8Array(arrayBuffer);
+    const txt = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.length, 65536)));
+    const he = txt.indexOf("end_header\n"); if (he < 0) throw new Error("PLY başlığı yok");
+    const lines = txt.slice(0, he).split("\n");
+    let n = 0; const props = [], types = [];
+    for (const l of lines) {
+      const t = l.trim().split(/\s+/);
+      if (t[0] === "element" && t[1] === "vertex") n = +t[2];
+      else if (t[0] === "property") { props.push(t[2]); types.push(t[1]); }
+      else if (t[0] === "element" && t[1] !== "vertex") break;
+    }
+    const ix = (k) => props.indexOf(k);
+    if (ix("f_dc_0") < 0) return null;
+    if (types.some((t) => t !== "float" && t !== "float32")) throw new Error("splat PLY: yalnızca float özellikler destekleniyor");
+    if (!/binary_little_endian/.test(txt.slice(0, he))) throw new Error("splat PLY: ikili (little endian) olmalı");
+    const dv = new DataView(arrayBuffer, new TextEncoder().encode(txt.slice(0, he + 11)).length);
+    const st = props.length * 4, SH0 = 0.28209479177387814;
+    const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Uint8Array(n * 3);
+    const flipY = /yuzey splatlari/.test(txt.slice(0, he));
+    const hasS = ix("scale_0") >= 0, rads = new Float32Array(hasS ? n : 0);
+    let rad = Infinity;
+    for (let i = 0; i < n; i++) {
+      const g = (k) => dv.getFloat32(i * st + ix(k) * 4, true);
+      let p = [g("x"), g("y"), g("z")], q = ix("nx") >= 0 ? [g("nx"), g("ny"), g("nz")] : [0, 1, 0];
+      if (flipY) { p = toCV(...p); q = toCV(...q); }
+      pos.set(p, i * 3); nor.set(q, i * 3);
+      for (let k = 0; k < 3; k++) col[i * 3 + k] = Math.max(0, Math.min(255, Math.round((g("f_dc_" + k) * SH0 + 0.5) * 255)));
+      if (hasS) { const r = Math.exp(Math.max(g("scale_0"), g("scale_1"))) / 0.6; rads[i] = r; rad = Math.min(rad, r); }
+    }
+    const out = { pos, nor, col, count: n, radius: hasS && n ? rad : 0.01 };
+    if (hasS) { let varies = false; for (let i = 0; i < n && !varies; i++) varies = rads[i] > rad * 1.01; if (varies) out.rad = rads; }
+    return out;
+  }
+
+  // COLMAP metin modeli (Schönberger 2016): cameras.txt, images.txt, points3D.txt
+  // Pozlar ARCore'dan, metre cinsinden → buradan eğitilen 3DGS gerçek ölçekte olur.
+  // Görüntüler normView ızgarasında okunduğundan iç parametreler doğrudan projeksiyon matrisinden gelir.
+  function colmapModel(keyframes, splats, opts = {}) {
+    const cams = [], imgs = [];
+    const maxPts = opts.maxPoints || 200000;
+    keyframes.forEach((kf, i) => {
+      const { P, M, CW, CH } = kf, Wd = kf.imgW || CW, Hd = kf.imgH || CH;
+      const fx = P[0] * Wd / 2, fy = P[5] * Hd / 2, cx = (1 - P[8]) * Wd / 2, cy = (1 + P[9]) * Hd / 2;
+      cams.push(`${i + 1} PINHOLE ${Wd} ${Hd} ${fx.toFixed(4)} ${fy.toFixed(4)} ${cx.toFixed(4)} ${cy.toFixed(4)}`);
+      // dünya'(Y aşağı) → kamera(OpenCV): D · M⁻¹ · G⁻¹,  D = G = diag(1,−1,−1)
+      const Mi = invertRigid(M);
+      const R = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], t = [0, 0, 0], sg = [1, -1, -1];
+      for (let r = 0; r < 3; r++) { for (let c = 0; c < 3; c++) R[r][c] = sg[r] * Mi[c * 4 + r] * sg[c]; t[r] = sg[r] * Mi[12 + r]; }
+      const q = rotToQuat(R);
+      imgs.push(`${i + 1} ${q.map((x) => x.toFixed(9)).join(" ")} ${t.map((x) => x.toFixed(6)).join(" ")} ${i + 1} ${kf.name || "frame_" + String(i + 1).padStart(5, "0") + ".jpg"}`, "");
+    });
+    const pts = [];
+    if (splats && splats.count) {
+      const step = Math.max(1, Math.ceil(splats.count / maxPts));
+      for (let i = 0, id = 1; i < splats.count; i += step, id++) {
+        const [x, y, z] = toCV(splats.pos[i * 3], splats.pos[i * 3 + 1], splats.pos[i * 3 + 2]);
+        pts.push(`${id} ${x.toFixed(5)} ${y.toFixed(5)} ${z.toFixed(5)} ${splats.col[i * 3]} ${splats.col[i * 3 + 1]} ${splats.col[i * 3 + 2]} 0`);
+      }
+    }
+    const head = (k) => `# RoomScan3D (ARCore pozları, metre)\n# ${k}\n`;
+    return {
+      "sparse/0/cameras.txt": head("CAMERA_ID MODEL WIDTH HEIGHT fx fy cx cy") + cams.join("\n") + "\n",
+      "sparse/0/images.txt": head("IMAGE_ID QW QX QY QZ TX TY TZ CAMERA_ID NAME") + imgs.join("\n") + "\n",
+      "sparse/0/points3D.txt": head("POINT3D_ID X Y Z R G B ERROR TRACK[]") + pts.join("\n") + "\n",
+    };
+  }
+  function rotToQuat(R) {
+    const tr = R[0][0] + R[1][1] + R[2][2];
+    let w, x, y, z;
+    if (tr > 0) { const s = Math.sqrt(tr + 1) * 2; w = s / 4; x = (R[2][1] - R[1][2]) / s; y = (R[0][2] - R[2][0]) / s; z = (R[1][0] - R[0][1]) / s; }
+    else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) { const s = Math.sqrt(1 + R[0][0] - R[1][1] - R[2][2]) * 2; w = (R[2][1] - R[1][2]) / s; x = s / 4; y = (R[0][1] + R[1][0]) / s; z = (R[0][2] + R[2][0]) / s; }
+    else if (R[1][1] > R[2][2]) { const s = Math.sqrt(1 + R[1][1] - R[0][0] - R[2][2]) * 2; w = (R[0][2] - R[2][0]) / s; x = (R[0][1] + R[1][0]) / s; y = s / 4; z = (R[1][2] + R[2][1]) / s; }
+    else { const s = Math.sqrt(1 + R[2][2] - R[0][0] - R[1][1]) * 2; w = (R[1][0] - R[0][1]) / s; x = (R[0][2] + R[2][0]) / s; y = (R[1][2] + R[2][1]) / s; z = s / 4; }
+    if (w < 0) { w = -w; x = -x; y = -y; z = -z; }
+    return [w, x, y, z];
+  }
+
+  // Sıkıştırmasız ZIP (stored). files: [{name, data: Uint8Array|string}]
+  const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  function crc32(u8) { let c = 0xffffffff; for (let i = 0; i < u8.length; i++) c = CRC_T[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+  function zipStore(files) {
+    const enc = new TextEncoder(), parts = [], central = [];
+    let off = 0;
+    for (const f of files) {
+      const name = enc.encode(f.name), data = typeof f.data === "string" ? enc.encode(f.data) : f.data, crc = crc32(data);
+      const lh = new DataView(new ArrayBuffer(30));
+      lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); lh.setUint16(8, 0, true);
+      lh.setUint16(10, 0, true); lh.setUint16(12, 0x21, true); lh.setUint32(14, crc, true);
+      lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true); lh.setUint16(26, name.length, true); lh.setUint16(28, 0, true);
+      parts.push(new Uint8Array(lh.buffer), name, data);
+      const ch = new DataView(new ArrayBuffer(46));
+      ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
+      ch.setUint16(10, 0, true); ch.setUint16(12, 0, true); ch.setUint16(14, 0x21, true); ch.setUint32(16, crc, true);
+      ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true); ch.setUint16(28, name.length, true);
+      ch.setUint32(42, off, true);
+      central.push(new Uint8Array(ch.buffer), name);
+      off += 30 + name.length + data.length;
+    }
+    const csize = central.reduce((t, a) => t + a.length, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+    end.setUint32(12, csize, true); end.setUint32(16, off, true);
+    const all = [...parts, ...central, new Uint8Array(end.buffer)];
+    const out = new Uint8Array(all.reduce((t, a) => t + a.length, 0));
+    let o = 0; for (const a of all) { out.set(a, o); o += a.length; }
+    return out;
+  }
+
+  // Basit PNG kodlayıcı (sıkıştırmasız deflate). rgba: satır 0 = üst. Tuvalin olmadığı yerde (Node, eski işçi).
+  function encodePNG(rgba, W, H) {
+    const raw = new Uint8Array(H * (W * 3 + 1));
+    for (let y = 0, o = 0; y < H; y++) { raw[o++] = 0; for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; raw[o++] = rgba[i]; raw[o++] = rgba[i + 1]; raw[o++] = rgba[i + 2]; } }
+    const blocks = [], MAXB = 65535;
+    for (let i = 0; i < raw.length; i += MAXB) {
+      const len = Math.min(MAXB, raw.length - i), hd = new Uint8Array(5);
+      hd[0] = i + len >= raw.length ? 1 : 0; hd[1] = len & 255; hd[2] = len >> 8; hd[3] = ~len & 255; hd[4] = (~len >> 8) & 255;
+      blocks.push(hd, raw.subarray(i, i + len));
+    }
+    let a = 1, b = 0; for (let i = 0; i < raw.length; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
+    const zlen = 2 + blocks.reduce((t, x) => t + x.length, 0) + 4, z = new Uint8Array(zlen);
+    z[0] = 0x78; z[1] = 0x01; let o = 2; for (const x of blocks) { z.set(x, o); o += x.length; }
+    const ad = ((b << 16) | a) >>> 0; z[o] = ad >>> 24; z[o + 1] = (ad >>> 16) & 255; z[o + 2] = (ad >>> 8) & 255; z[o + 3] = ad & 255;
+    const chunk = (type, data) => {
+      const c = new Uint8Array(12 + data.length), dv = new DataView(c.buffer);
+      dv.setUint32(0, data.length); for (let i = 0; i < 4; i++) c[4 + i] = type.charCodeAt(i);
+      c.set(data, 8); dv.setUint32(8 + data.length, crc32(c.subarray(4, 8 + data.length))); return c;
+    };
+    const ihdr = new Uint8Array(13), dv = new DataView(ihdr.buffer);
+    dv.setUint32(0, W); dv.setUint32(4, H); ihdr[8] = 8; ihdr[9] = 2;
+    const parts = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", z), chunk("IEND", new Uint8Array(0))];
+    const out = new Uint8Array(parts.reduce((t, x) => t + x.length, 0)); let p = 0; for (const x of parts) { out.set(x, p); p += x.length; }
+    return out;
+  }
+
+  // Anahtar kare keskinliği: gri tonlu Laplace varyansı (Pech-Pacheco 2000)
+  function sharpness(rgba, W, H) {
+    let s = 0, s2 = 0, n = 0;
+    const L = (i) => rgba[i] * 0.299 + rgba[i + 1] * 0.587 + rgba[i + 2] * 0.114;
+    for (let y = 1; y < H - 1; y += 2) for (let x = 1; x < W - 1; x += 2) {
+      const i = (y * W + x) * 4;
+      const l = 4 * L(i) - L(i - 4) - L(i + 4) - L(i - W * 4) - L(i + W * 4);
+      s += l; s2 += l * l; n++;
+    }
+    return n ? s2 / n - (s / n) ** 2 : 0;
+  }
+
   return {
     mul4, perspective, lookAt, invertRigid, unprojectToView, transformPoint,
     TSDFVolume, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
     writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, triangulate,
+    SplatBuilder, buildSplats, fillSplatHoles, splatsFromMesh, writeSplatPLY, parseSplatPLY, colmapModel, zipStore, crc32, encodePNG, sharpness,
   };
 });

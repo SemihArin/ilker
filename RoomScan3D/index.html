@@ -105,7 +105,8 @@ table.walls td:last-child{color:var(--muted)}
       <button class="btn" id="vTop">Üstten</button>
       <button class="btn" id="vReset">Ortala</button>
       <button class="btn on" id="vOutline">Duvar çizgileri</button>
-      <button class="btn" id="vModel" title="Ham: taranan yüzey · Temiz: düz duvarlar, kapı/pencere boşlukları">Model: ham</button>
+      <button class="btn" id="vModel" title="Foto: kamera görüntülerinden fotogerçekçi yüzey · Ham: taranan mesh · Temiz: düz duvarlar, kapı/pencere boşlukları">Model: ham</button>
+      <button class="btn" id="vPath" title="Anahtar karelerin çekildiği kamera yolu">Kamera yolu</button>
       <label class="row" style="padding:0 6px">Tavanı kes <input type="range" id="vClip" min="0" max="1000" value="1000"></label>
     </div>
   </div>
@@ -130,6 +131,8 @@ table.walls td:last-child{color:var(--muted)}
       <button class="btn" id="dlSvg">Kat planı SVG</button>
       <button class="btn" id="dlDxf">Kat planı DXF</button>
       <button class="btn" id="dlClean">Temiz model OBJ</button>
+      <button class="btn" id="dlSplat" title="3D Gaussian Splatting PLY: SuperSplat, LichtFeld Studio ve benzerleri açar">Splat PLY (3DGS)</button>
+      <button class="btn" id="dlColmap" title="Fotoğraflar + metrik ARCore pozları: bilgisayarda gerçek 3DGS eğitimi için (LichtFeld Studio, gsplat, Nerfstudio)">COLMAP veri seti (ZIP)</button>
       <button class="btn" id="dlReport">Rapor JSON</button>
       <button class="btn" id="back">Ana ekran</button>
     </div>
@@ -257,6 +260,134 @@ function makeLiveMesh(gl) {
     get count() { return n / 3; },
   };
 }
+/* Yüzey splat çizici (Botsch ve ark. 2005, "High-quality surface splatting on today's GPUs"):
+   her splat yüzeye teğet bir disk; parça gölgelendiricide piksel ışını disk düzlemiyle kesilir (doğru derinlik),
+   1) görünürlük geçişi (derinlik, biraz geriye itilmiş) 2) Gauss ağırlıklı renk toplama 3) normalleştirme.
+   Böylece komşu diskler yumuşakça harmanlanır; sıralama gerekmez. WebGL2 + kayan noktalı hedef yoksa tek geçiş. */
+const SPLAT_VS = `#version 300 es
+in vec3 aPos; in vec3 aNor; in vec3 aCol; in float aRad;
+uniform mat4 uV; uniform mat4 uP; uniform float uH; uniform float uClipY; uniform float uMaxPt;
+out vec3 vC; out vec3 vN; out vec3 vCol; out float vR;
+void main(){
+  vec4 c = uV*vec4(aPos,1.); vec3 n = normalize(mat3(uV)*aNor);
+  vC=c.xyz; vN=n; vCol=aCol/255.; vR=aRad;
+  if(aPos.y>uClipY || dot(n,c.xyz)>0. || c.z>-0.02){ gl_Position=vec4(2.,2.,2.,1.); gl_PointSize=0.; return; }
+  gl_Position = uP*c;
+  gl_PointSize = clamp(aRad*uP[1][1]*uH/(-c.z)+2., 1., uMaxPt);
+}`;
+const SPLAT_FS = `#version 300 es
+precision highp float;
+in vec3 vC; in vec3 vN; in vec3 vCol; in float vR;
+uniform mat4 uP; uniform mat4 uPinv; uniform vec2 uVP; uniform float uEps; uniform float uOpaque;
+out vec4 o;
+void main(){
+  vec2 ndc = gl_FragCoord.xy/uVP*2.-1.;
+  vec4 q = uPinv*vec4(ndc,-1.,1.); vec3 d = normalize(q.xyz/q.w);
+  float den = dot(vN,d); if(abs(den)<1e-4) discard;
+  float t = dot(vN,vC)/den; vec3 p = d*t; vec3 e = p-vC; float r2 = dot(e,e)/(vR*vR);
+  if(t<=0. || r2>1.) discard;
+  vec4 cl = uP*vec4(p+d*(uEps*vR),1.); gl_FragDepth = clamp(cl.z/cl.w*.5+.5, 0., 1.);
+  float w = uOpaque>.5 ? 1. : exp(-2.5*r2);
+  o = vec4(vCol*w, w);
+}`;
+const NORM_VS = `#version 300 es
+in vec2 p; void main(){ gl_Position=vec4(p,0.,1.); }`;
+const NORM_FS = `#version 300 es
+precision highp float; uniform sampler2D uAcc; uniform vec3 uBg; out vec4 o;
+void main(){ vec4 a = texelFetch(uAcc, ivec2(gl_FragCoord.xy), 0); o = vec4(a.w>1e-4 ? a.rgb/a.w : uBg, 1.); }`;
+function makeSplatRenderer(gl) {
+  if (!(typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext)) return null;
+  const pr = program(gl, SPLAT_VS, SPLAT_FS), nr = program(gl, NORM_VS, NORM_FS);
+  const pb = gl.createBuffer(), nb = gl.createBuffer(), cb = gl.createBuffer(), rb = gl.createBuffer(), qb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, qb); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const floatOK = !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float"));
+  const maxPt = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1] || 64;
+  let n = 0, radius = 0.01, fb = null;
+  function target(w, h) {
+    if (fb && fb.w === w && fb.h === h) return fb;
+    if (fb) { gl.deleteFramebuffer(fb.f); gl.deleteTexture(fb.t); gl.deleteRenderbuffer(fb.d); }
+    const f = gl.createFramebuffer(), t = gl.createTexture(), d = gl.createRenderbuffer();
+    gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, d); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, d);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    fb = { f, t, d, w, h, ok };
+    return fb;
+  }
+  return {
+    set(sp) {
+      const col = new Float32Array(sp.count * 3); for (let i = 0; i < col.length; i++) col[i] = sp.col[i];
+      gl.bindBuffer(gl.ARRAY_BUFFER, pb); gl.bufferData(gl.ARRAY_BUFFER, sp.pos, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, nb); gl.bufferData(gl.ARRAY_BUFFER, sp.nor, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, cb); gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, rb); gl.bufferData(gl.ARRAY_BUFFER, sp.rad || new Float32Array(sp.count).fill(sp.radius || 0.01), gl.STATIC_DRAW);
+      n = sp.count; radius = sp.radius || 0.01;
+    },
+    get count() { return n; },
+    get blended() { return floatOK; },
+    // P, Vw: projeksiyon ve görüş matrisleri; w, h: çizim tamponu; bg: arka plan rengi
+    draw(P, Vw, w, h, clipY, bg) {
+      if (!n) return;
+      const Pinv = invert4(P);
+      const pass = (eps, opaque) => {
+        gl.useProgram(pr.p);
+        gl.uniformMatrix4fv(pr.u.uV, false, Vw); gl.uniformMatrix4fv(pr.u.uP, false, P); gl.uniformMatrix4fv(pr.u.uPinv, false, Pinv);
+        gl.uniform1f(pr.u.uH, h); gl.uniform1f(pr.u.uClipY, clipY); gl.uniform1f(pr.u.uMaxPt, maxPt);
+        gl.uniform2f(pr.u.uVP, w, h); gl.uniform1f(pr.u.uEps, eps); gl.uniform1f(pr.u.uOpaque, opaque ? 1 : 0);
+        attrib(gl, pr, "aPos", pb, 3); attrib(gl, pr, "aNor", nb, 3); attrib(gl, pr, "aCol", cb, 3); attrib(gl, pr, "aRad", rb, 1);
+        gl.drawArrays(gl.POINTS, 0, n);
+        for (const k of ["aNor", "aCol", "aRad"]) if (pr.a[k] !== undefined) gl.disableVertexAttribArray(pr.a[k]);
+      };
+      const t = floatOK ? target(w, h) : null;
+      if (!t || !t.ok) { // yedek: opak diskler
+        gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND); pass(0, true); return;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.f); gl.viewport(0, 0, w, h);
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+      // 1) görünürlük: diskler yarıçap kadar geride
+      gl.colorMask(false, false, false, false); gl.depthMask(true); gl.disable(gl.BLEND);
+      pass(1.2, true);
+      // 2) toplama: yalnızca görünür yüzeye yakın diskler, Gauss ağırlıkla
+      gl.colorMask(true, true, true, true); gl.depthMask(false); gl.depthFunc(gl.LEQUAL);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+      pass(0, false);
+      gl.disable(gl.BLEND); gl.depthMask(true); gl.depthFunc(gl.LESS);
+      // 3) normalleştir → ekran
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.disable(gl.DEPTH_TEST);
+      gl.useProgram(nr.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t.t); gl.uniform1i(nr.u.uAcc, 0); gl.uniform3f(nr.u.uBg, bg[0], bg[1], bg[2]);
+      attrib(gl, nr, "p", qb, 2); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    },
+  };
+}
+// Genel 4×4 ters (projeksiyon için)
+function invert4(m) {
+  const a = m, inv = new Float32Array(16);
+  inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+  inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+  inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+  inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+  inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+  inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+  inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+  inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+  inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+  inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+  inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+  inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+  inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+  inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+  inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+  inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+  const det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+  for (let i = 0; i < 16; i++) inv[i] /= det;
+  return inv;
+}
 function makeGL(gl) {
   const pts = program(gl, POINT_VS, POINT_FS), lin = program(gl, LINE_VS, LINE_FS);
   const pb = gl.createBuffer(), cb = gl.createBuffer(), lb = gl.createBuffer();
@@ -306,6 +437,7 @@ async function checkSupport() {
    AR TARAMA — ARCore derinliği + SLAM pozu → TSDF (işçide)
    ===================================================================== */
 const AR = {};
+const KEY_W = 320, KEY_MAX = 250; // anahtar kare genişliği (px) ve en çok sayısı
 async function requestARSession(overlay) {
   const base = {
     requiredFeatures: ["local", "depth-sensing"],
@@ -355,6 +487,7 @@ async function startAR() {
     scanning: true, preview: true, frame: 0, t0: performance.now(), paused: 0, pauseAt: 0,
     lastQ: null, lastT: 0, hit: null, measA: null, measures: [],
     busy: false, sent: 0, skippedStale: 0, lastHash: -1, depthOK: false, cameraOK: false, lastPreview: 0, previewBusy: false,
+    keys: [], lastKeyT: -1e9,
     cov: null, stats: { ms: 0, blocks: 0, mem: 0 }, depthType: session.depthType || null, depthFormat: session.depthDataFormat || "luminance-alpha",
   });
   worker.onmessage = onWorkerMessage;
@@ -374,6 +507,8 @@ function onWorkerMessage(e) {
     if (m.ms) AR.previewEvery = Math.max(1200, Math.min(5000, m.ms * 5)); // işçiyi önizlemeyle boğma
     if (m.coverage) { AR.cov = m.coverage; updateCoverage(); }
   } else if (m.type === "mesh") onMesh(m);
+  else if (m.type === "splatProgress") { if (current && current.splatPending) $("#viewerInfo").textContent = `Fotogerçekçi model: ${m.i}/${m.n} foto…`; }
+  else if (m.type === "splats") onSplats(m);
   else if (m.type === "error") { console.error(m.error); AR.busy = false; AR.previewBusy = false; if (!$("#busy").classList.contains("hidden")) { $("#busy").classList.add("hidden"); alert("İşleme hatası: " + m.error.split("\n")[0]); } }
 }
 
@@ -425,22 +560,24 @@ function readCamera(view, GW, GH) {
   let tex;
   try { tex = binding.getCameraImage(view.camera); } catch { return null; }
   if (!tex) return null;
-  if (!AR.cam || AR.cam.w !== GW || AR.cam.h !== GH) {
-    if (!AR.cam) {
-      const prog = program(gl, "attribute vec2 p; varying vec2 uv; void main(){ uv=p*.5+.5; gl_Position=vec4(p,0.,1.); }",
-        "precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor=texture2D(t,uv); }");
-      const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-      AR.cam = { prog, buf, fbo: gl.createFramebuffer(), tex: gl.createTexture() };
-    }
-    gl.bindTexture(gl.TEXTURE_2D, AR.cam.tex);
+  if (!AR.cam) {
+    const prog = program(gl, "attribute vec2 p; varying vec2 uv; void main(){ uv=p*.5+.5; gl_Position=vec4(p,0.,1.); }",
+      "precision mediump float; varying vec2 uv; uniform sampler2D t; void main(){ gl_FragColor=texture2D(t,uv); }");
+    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    AR.cam = { prog, buf, fbos: {} };
+  }
+  const c = AR.cam, sz = GW + "x" + GH; // renk (küçük) ve anahtar kare (büyük) için ayrı hedefler
+  if (!c.fbos[sz]) {
+    const fbo = gl.createFramebuffer(), t2 = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t2);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, GW, GH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, AR.cam.fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, AR.cam.tex, 0);
-    AR.cam.w = GW; AR.cam.h = GH;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t2, 0);
+    c.fbos[sz] = fbo;
   }
-  const c = AR.cam, px = new Uint8Array(GW * GH * 4);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, c.fbo);
+  const px = new Uint8Array(GW * GH * 4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, c.fbos[sz]);
   gl.viewport(0, 0, GW, GH); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST);
   gl.useProgram(c.prog.p);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(c.prog.u.t, 0);
@@ -498,8 +635,23 @@ function onXRFrame(t, frame) {
             P: Float32Array.from(view.projectionMatrix), M: Float32Array.from(view.transform.matrix), Minv: Float32Array.from(view.transform.inverse.matrix),
             color, CW, CH, colorFlip: settings.flip,
           };
+          // Anahtar kare: yavaş hareket, yeni bakış açısı (konum ≥ 20 cm ya da yön ≥ 15°), en az 0,4 sn arayla
+          if (color && omega < 0.6 && AR.keys.length < KEY_MAX && t - AR.lastKeyT > 400) {
+            const M = f.M, p = [M[12], M[13], M[14]], fw = [-M[8], -M[9], -M[10]];
+            const novel = AR.keys.every((k) => Math.hypot(p[0] - k.p[0], p[1] - k.p[1], p[2] - k.p[2]) > 0.2 || fw[0] * k.f[0] + fw[1] * k.f[1] + fw[2] * k.f[2] < 0.966);
+            if (novel) {
+              const KW = KEY_W, KH = Math.round((KEY_W * vp.height) / vp.width), img = readCamera(view, KW, KH);
+              if (img) {
+                // GL okuması alttan başlar; görüntü üstten başlamalı (JPEG, COLMAP). Dikey çevirme ayarı açıksa doku zaten ters.
+                let rgba = img;
+                if (!settings.flip) { rgba = new Uint8Array(img.length); const rw = KW * 4; for (let r = 0; r < KH; r++) rgba.set(img.subarray((KH - 1 - r) * rw, (KH - r) * rw), r * rw); }
+                f.key = { rgba, CW: KW, CH: KH };
+                AR.keys.push({ p, f: fw }); AR.lastKeyT = t;
+              }
+            }
+          }
           AR.busy = true; AR.sent++;
-          const tf = [f.depth.buffer]; if (color) tf.push(color.buffer);
+          const tf = [f.depth.buffer]; if (color) tf.push(color.buffer); if (f.key) tf.push(f.key.rgba.buffer);
           AR.worker.postMessage({ type: "frame", frame: f }, tf);
         }
       }
@@ -546,7 +698,7 @@ function onXRFrame(t, frame) {
   if (AR.frame % 15 === 0) {
     const sec = Math.floor((performance.now() - AR.t0 - AR.paused - (AR.scanning ? 0 : performance.now() - AR.pauseAt)) / 1000);
     $("#arTime").textContent = Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
-    $("#arStat").textContent = `${AR.stats.frames || 0} kare · ${fmt1(AR.stats.mem || 0)} MB${AR.cameraOK ? "" : " · renksiz"}`;
+    $("#arStat").textContent = `${AR.stats.frames || 0} kare · ${AR.keys.length} foto · ${fmt1(AR.stats.mem || 0)} MB${AR.cameraOK ? "" : " · renksiz"}`;
   }
 }
 
@@ -560,30 +712,43 @@ function finishAR() {
 }
 function onMesh(m) {
   $("#busy").classList.add("hidden");
-  AR.worker.terminate(); AR.worker = null;
+  if (!m.keys) { AR.worker.terminate(); AR.worker = null; }
   const mesh = m.mesh;
   if (!mesh.vcount) { alert("Yüzey çıkarılamadı. Daha uzun ve yavaş tara."); return; }
   openResult(mesh, m.room, { title: "Yeni tarama", measures: AR.measures, source: "ar", voxel: m.voxel, trajectory: m.trajectory, depthType: AR.depthType, ms: m.ms });
+  if (m.keys) { current.splatPending = true; $("#viewerInfo").textContent = `Fotogerçekçi model: 0/${m.keys} foto…`; }
+}
+function onSplats(m) {
+  if (AR.worker) { AR.worker.terminate(); AR.worker = null; }
+  if (!current) return;
+  current.splatPending = false;
+  if (!m.splats || !m.splats.count) { $("#viewerInfo").textContent = current.raw.tcount.toLocaleString("tr-TR") + " üçgen"; return; }
+  current.splats = m.splats; current.keys = m.keys;
+  current.meta.camPath = m.keys.map((k) => [k.M[12], k.M[13], k.M[14]]);
+  log(($("#log").textContent ? $("#log").textContent + " " : "") + `Fotogerçekçi model ${(m.ms / 1000).toFixed(1)} sn (${m.keys.length} foto).`);
+  setView("foto");
+  updateExportButtons();
 }
 
 /* =====================================================================
    SONUÇ: mesh görüntüleyici, ölçüler, kat planı
    ===================================================================== */
-const V = { yaw: 0.6, pitch: 0.6, dist: 6, target: [0, 0, 0], mode: 0, outline: true, clip: 1 };
+const V = { yaw: 0.6, pitch: 0.6, dist: 6, target: [0, 0, 0], mode: 0, outline: true, clip: 1, path: false };
 let viewer = null, current = null;
 
 function openResult(mesh, room, meta) {
   show("#result");
-  current = { mesh, room, meta, date: new Date().toISOString(), raw: mesh, clean: null, showClean: false };
+  current = { mesh, room, meta, date: new Date().toISOString(), raw: mesh, clean: null, view: "ham", splats: meta.splats || null, keys: null };
   if (room && room.ok && mesh.idx) { try { current.clean = C.buildCleanModel(room, mesh, { ceiling: true }); } catch (e) { console.warn(e); } }
-  $("#vModel").disabled = !current.clean; $("#vModel").textContent = "Model: ham"; $("#vModel").classList.remove("on");
   $("#resultTitle").textContent = meta.title || "3D oda modeli";
   $("#viewerInfo").textContent = mesh.idx ? `${mesh.tcount.toLocaleString("tr-TR")} üçgen` : `${mesh.vcount.toLocaleString("tr-TR")} nokta`;
   $("#saveServer").disabled = meta.source === "server";
   $("#dlObj").disabled = !mesh.idx; $("#dlSvg").disabled = $("#dlDxf").disabled = !(room && room.ok); $("#dlClean").disabled = !current.clean;
+  updateExportButtons();
   log(meta.source === "server" ? "Sunucudan yüklendi: " + meta.file : meta.ms ? `Mesh ve oda analizi ${Math.round(meta.ms)} ms sürdü.` : "");
   renderDims(room, meta);
   setupViewer(mesh, room);
+  setView(current.splats ? "foto" : "ham");
   $("#plan").innerHTML = room && room.ok ? C.floorPlanSVG(room, meta.title) : '<div style="padding:20px;color:#555">Kat planı için yeterli veri yok.</div>';
   const mp = $("#measPanel");
   mp.classList.toggle("hidden", !(meta.measures && meta.measures.length));
@@ -637,7 +802,7 @@ function setupViewer(mesh, room, keepView) {
     const gl = canvas.getContext("webgl2", { antialias: true }) || canvas.getContext("webgl", { antialias: true });
     if (!gl) { log("WebGL yok, 3D görüntüleyici açılamadı."); return; }
     const u32 = (typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext) || !!gl.getExtension("OES_element_index_uint");
-    viewer = { gl, u32, prog: program(gl, MESH_VS, MESH_FS), base: makeGL(gl), pb: gl.createBuffer(), nb: gl.createBuffer(), cb: gl.createBuffer(), ib: gl.createBuffer(), n: 0 };
+    viewer = { gl, u32, prog: program(gl, MESH_VS, MESH_FS), base: makeGL(gl), splat: makeSplatRenderer(gl), pb: gl.createBuffer(), nb: gl.createBuffer(), cb: gl.createBuffer(), ib: gl.createBuffer(), n: 0 };
     bindOrbit(canvas);
     new ResizeObserver(drawViewer).observe(canvas);
   }
@@ -680,9 +845,12 @@ function drawViewer() {
   gl.viewport(0, 0, w, h); gl.clearColor(0.02, 0.035, 0.06, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
   const cp = Math.cos(V.pitch), eye = [V.target[0] + V.dist * cp * Math.sin(V.yaw), V.target[1] + V.dist * Math.sin(V.pitch), V.target[2] + V.dist * cp * Math.cos(V.yaw)];
-  const P = C.perspective(0.9, w / h, 0.05, 200), mvp = C.mul4(P, C.lookAt(eye, V.target, [0, 1, 0]));
+  const P = C.perspective(0.9, w / h, 0.05, 200), Vw = C.lookAt(eye, V.target, [0, 1, 0]), mvp = C.mul4(P, Vw);
   const clipY = V.clip >= 0.999 ? 1e9 : V.yMin + (V.yMax - V.yMin) * V.clip;
-  if (viewer.points) viewer.base.drawPoints(mvp, (current.meta.voxel || 0.03) * P[5] * h * 0.6, 1);
+  if (current.view === "foto" && current.splats) {
+    if (viewer.splat) viewer.splat.draw(P, Vw, w, h, clipY, [0.02, 0.035, 0.06]);
+    else viewer.base.drawPoints(mvp, (current.splats.radius || 0.01) * 2 * P[5] * h * 0.5, 1);
+  } else if (viewer.points) viewer.base.drawPoints(mvp, (current.meta.voxel || 0.03) * P[5] * h * 0.6, 1);
   else if (viewer.n) {
     const pr = viewer.prog; gl.useProgram(pr.p);
     gl.uniformMatrix4fv(pr.u.uMVP, false, mvp); gl.uniform1f(pr.u.uMode, V.mode); gl.uniform2f(pr.u.uYR, V.yMin, V.yMax); gl.uniform1f(pr.u.uClipY, clipY);
@@ -715,6 +883,11 @@ function drawViewer() {
     viewer.base.lines(mvp, O["kapı"], [1, 0.6, 0.2, 1]);
     viewer.base.lines(mvp, O["pencere"], [0.45, 0.75, 1, 1]);
     viewer.base.lines(mvp, O["açıklık"], [1, 1, 1, 1]);
+  }
+  const cpth = current.meta.camPath;
+  if (V.path && cpth && cpth.length > 1) { // kamera yolu (anahtar kareler)
+    const L = []; for (let i = 1; i < cpth.length; i++) L.push(...cpth[i - 1], ...cpth[i]);
+    gl.disable(gl.DEPTH_TEST); viewer.base.lines(mvp, L, [1, 0.25, 0.25, 1]);
   }
   const ms = current.meta.measures || [];
   if (ms.length) { const L = []; for (const m of ms) L.push(...m.a, ...m.b); gl.disable(gl.DEPTH_TEST); viewer.base.lines(mvp, L, [1, 0.85, 0.2, 1]); }
@@ -751,19 +924,39 @@ $("#vColor").onclick = () => { V.mode = (V.mode + 1) % 3; updateColorBtn(); redr
 $("#vTop").onclick = () => { V.pitch = 1.55; V.yaw = -(current?.room?.angle || 0); redraw(); };
 $("#vReset").onclick = () => { resetView(); redraw(); };
 $("#vOutline").onclick = () => { V.outline = !V.outline; $("#vOutline").classList.toggle("on", V.outline); redraw(); };
-$("#vModel").onclick = () => {
-  if (!current || !current.clean) return;
-  current.showClean = !current.showClean;
-  $("#vModel").textContent = "Model: " + (current.showClean ? "temiz" : "ham"); $("#vModel").classList.toggle("on", current.showClean);
-  setupViewer(current.showClean ? current.clean : current.raw, current.room, true);
-};
+function viewModes() { return [current.splats && "foto", "ham", current.clean && "temiz"].filter(Boolean); }
+function setView(v) {
+  if (!current) return;
+  const prev = current.view; current.view = v;
+  const modes = viewModes();
+  $("#vModel").textContent = "Model: " + v; $("#vModel").disabled = modes.length < 2; $("#vModel").classList.toggle("on", v !== "ham");
+  $("#vColor").disabled = v === "foto";
+  if (v === "foto") {
+    if (viewer.splat && viewer.splatSrc !== current.splats) { viewer.splat.set(current.splats); viewer.splatSrc = current.splats; }
+    if (!viewer.splat && viewer.splatSrc !== current.splats) { viewer.base.setPoints(current.splats.pos, current.splats.col, current.splats.count); viewer.splatSrc = current.splats; viewer.points = false; }
+    $("#viewerInfo").textContent = current.splats.count.toLocaleString("tr-TR") + " splat" + (current.keys ? " · " + current.keys.length + " foto" : "");
+    redraw();
+  } else {
+    if (prev === "foto" && !viewer.splat) viewer.splatSrc = null;
+    setupViewer(v === "temiz" ? current.clean : current.raw, current.room, true);
+    const m = v === "temiz" ? current.clean : current.raw;
+    $("#viewerInfo").textContent = m.idx ? `${m.tcount.toLocaleString("tr-TR")} üçgen` : `${m.vcount.toLocaleString("tr-TR")} nokta`;
+  }
+}
+function updateExportButtons() {
+  $("#dlSplat").disabled = !current.splats;
+  $("#dlColmap").disabled = !(current.keys && current.keys.length);
+  $("#vPath").disabled = !(current.meta.camPath && current.meta.camPath.length > 1);
+}
+$("#vModel").onclick = () => { if (!current) return; const m = viewModes(); setView(m[(m.indexOf(current.view) + 1) % m.length]); };
+$("#vPath").onclick = () => { V.path = !V.path; $("#vPath").classList.toggle("on", V.path); redraw(); };
 $("#vClip").oninput = (e) => { V.clip = e.target.value / 1000; redraw(); };
 
 /* ---- Dışa aktarma / kayıt ---- */
 function reportOf() {
   const r = current.room, R3 = (v) => Math.round(v * 1000) / 1000;
   return {
-    app: "RoomScan 3D", version: 4, date: current.date, voxel_m: current.meta.voxel, depth_type: current.meta.depthType || null,
+    app: "RoomScan 3D", version: 6, splats: current.splats ? current.splats.count : 0, photos: current.keys ? current.keys.length : 0, date: current.date, voxel_m: current.meta.voxel, depth_type: current.meta.depthType || null,
     mesh: { vertices: current.mesh.vcount, triangles: current.mesh.tcount || 0 },
     room: r && r.ok ? {
       area_m2: R3(r.area), total_area_m2: R3(r.totalArea ?? r.area), perimeter_m: R3(r.perimeter), height_m: R3(r.height), ceiling_detected: r.ceilingDetected, volume_m3: R3(r.volume),
@@ -793,19 +986,51 @@ $("#dlObj").onclick = () => download(baseName() + ".obj", C.writeOBJ(current.mes
 $("#dlSvg").onclick = () => download(baseName() + "_plan.svg", C.floorPlanSVG(current.room, $("#scanName").value || current.meta.title), "image/svg+xml");
 $("#dlDxf").onclick = () => download(baseName() + "_plan.dxf", C.floorPlanDXF(current.room), "application/dxf");
 $("#dlClean").onclick = () => current.clean && download(baseName() + "_temiz.obj", C.writeOBJ(current.clean, "RoomScan 3D temiz model · metre, +Y yukarı · zemin, tavan, duvarlar (kapı/pencere boşluklu)"), "text/plain");
+$("#dlSplat").onclick = () => current.splats && download(baseName() + "_splat.ply", C.writeSplatPLY(current.splats), "application/octet-stream");
+// COLMAP metin modeli + fotoğraflar → ZIP (sıkıştırmasız; JPEG zaten sıkışık)
+async function colmapZip() {
+  const files = [], keys = current.keys;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i], name = "frame_" + String(i + 1).padStart(5, "0");
+    if (k.blob) { k.name = name + ".jpg"; files.push({ name: "images/" + k.name, data: new Uint8Array(await k.blob.arrayBuffer()) }); }
+    else { k.name = name + ".png"; files.push({ name: "images/" + k.name, data: C.encodePNG(k.rgba, k.CW, k.CH) }); }
+  }
+  const model = C.colmapModel(keys, current.splats);
+  for (const [n, t] of Object.entries(model)) files.push({ name: n, data: t });
+  files.push({ name: "README.txt", data: "RoomScan 3D COLMAP veri seti\n- images/: anahtar kareler\n- sparse/0/: kamera iç parametreleri (PINHOLE), pozlar (ARCore, metre), başlangıç noktaları (splat merkezleri)\n" +
+    "Koordinatlar: COLMAP/OpenCV kuralı (Y aşağı); ölçek gerçek metredir.\nLichtFeld Studio / gsplat / Nerfstudio (colmap biçimi) ile 3D Gaussian Splatting eğitimi için doğrudan kullanılabilir.\n" });
+  return C.zipStore(files);
+}
+$("#dlColmap").onclick = async () => {
+  if (!current.keys) return;
+  const b = $("#dlColmap"); b.disabled = true;
+  try { download(baseName() + "_colmap.zip", await colmapZip(), "application/zip"); } finally { b.disabled = false; }
+};
 $("#dlReport").onclick = () => download(baseName() + ".json", JSON.stringify(reportOf(), null, 2), "application/json");
 $("#saveServer").onclick = async () => {
   const btn = $("#saveServer"); btn.disabled = true; log("Sunucuya gönderiliyor…");
   try {
     const r = await fetch("/api/scan?name=" + encodeURIComponent($("#scanName").value || ""), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: plyBuffer() });
     const j = await r.json(); if (!j.ok) throw new Error(j.error);
-    log("Kaydedildi: " + j.file + " · " + (j.bytes / 1048576).toFixed(1) + " MB"); loadScanList();
+    let msg = "Kaydedildi: " + j.file + " · " + (j.bytes / 1048576).toFixed(1) + " MB";
+    if (current.splats) {
+      const r2 = await fetch("/api/scan?name=" + encodeURIComponent(($("#scanName").value || "") + "_splat"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: C.writeSplatPLY(current.splats) });
+      const j2 = await r2.json(); if (j2.ok) msg += " · " + j2.file + " · " + (j2.bytes / 1048576).toFixed(1) + " MB";
+    }
+    log(msg); loadScanList();
   } catch (e) { log("Sunucuya kaydedilemedi (" + e.message + "). Bunun yerine 'PLY' ile indir."); btn.disabled = false; }
 };
 $("#back").onclick = () => show("#home");
 
 function openPLY(buf, meta) {
   let m;
+  try {
+    const sp = C.parseSplatPLY(buf);
+    if (sp) { // splat dosyası: nokta bulutu olarak ölçüm yok, fotogerçekçi görünüm
+      openResult({ pos: sp.pos, col: sp.col, nor: sp.nor, vcount: sp.count }, null, Object.assign({ voxel: 0.03, measures: [], splats: sp }, meta));
+      return;
+    }
+  } catch (e) { alert("PLY okunamadı: " + e.message); return; }
   try { m = C.parsePLY(buf); } catch (e) { alert("PLY okunamadı: " + e.message); return; }
   const get = (p) => { const c = m.comments.find((x) => x.startsWith(p + " ")); try { return c ? JSON.parse(c.slice(p.length + 1)) : null; } catch { return null; } };
   const rep = get("report"), traj = get("traj") || [];

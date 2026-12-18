@@ -6,6 +6,13 @@ Android telefonda Chrome üzerinden çalışır. Odayı **metre ölçekli 3D mes
 açıklıklar ayrılır. Sonuç PLY/OBJ mesh, **temiz parametrik model** (düz duvarlar, boşluklu), SVG ve **DXF**
 kat planı ve JSON rapor olarak dışa aktarılır.
 
+Tarama sırasında çekilen **fotoğraflardan fotogerçekçi bir 3D model** (renkli yüzey splatları) de üretilir.
+Bu, FeedForward / LingBot-Map gibi "videodan 3D" sistemlerinin telefonda çalışan karşılığıdır: o sistemler kamera
+pozunu ve derinliği bir sinir ağıyla tahmin eder ve güçlü NVIDIA ekran kartı ister. Burada poz ve **metre ölçekli**
+derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek metredir. Sonuç standart **3DGS PLY**
+(SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
+3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
+
 ## Yöntem (araştırmaya dayalı)
 
 | Aşama | Ne yapılıyor | Dayanak |
@@ -22,6 +29,9 @@ kat planı ve JSON rapor olarak dışa aktarılır.
 | Açıklık türü | Duvar hattı boyunca her 5 cm'de 32 kutulu dikey yüzey profili: orta bant boş + altta denizlik + üstte lento → **pencere**; zeminden açık + lento + ötesi görülüyor → **kapı**; lentosuz → **açıklık**; ötesi görülmüyor → **görünmeyen** (mobilya arkası ya da taranmamış). Belirsiz boşluk pencere sayılmaz. | |
 | Kenar filtresi | Komşusuyla derinlik farkı büyük pikseller (ön/arka plan karışımı, "uçan piksel") füzyona katılmaz. | |
 | Yönlendirme | Taramada **Zemin / Üst duvar / Tavan** kapsama rozetleri ve ipuçları gösterilir. | RoomPlan tarzı kullanıcı yönlendirmesi |
+| Anahtar kareler | Yavaş hareket (<0,6 rad/s) ve yeni bakış açısı (≥ 20 cm ya da ≥ 15°) olduğunda kamera görüntüsü 320 px genişlikte okunur, derinlik ve pozla birlikte saklanır (JPEG, en çok 250). Keskinlik (Laplace varyansı) ölçülür. | Anahtar kare seçimi: KinectFusion/ORB-SLAM ailesi; bulanıklık: Pech-Pacheco 2000 |
+| Fotogerçekçi model | Her anahtar karenin pikselinden ışın atılır, ham derinlikle başlanıp birleştirilmiş TSDF yüzeyine **küre izlemeyle** oturtulur (gürültüsüz konum, keskin renk). Aynı 1,5 cm yüzey hücresine düşen örnekler en iyi görüşe ağırlık verilerek birleşir: w = (cosθ / mesafe)⁴ × keskinlik. Hiçbir fotoğrafta iyi görülmeyen yerler mesh renkleriyle doldurulur. | KinectFusion ışın izleme; ElasticFusion surfel; 2D Gaussian Splatting (disk biçimli Gaussian) |
+| Splat çizimi | Her splat yüzeye teğet bir disk. Parça gölgelendiricide piksel ışını disk düzlemiyle kesilir (doğru derinlik); görünürlük + Gauss ağırlıklı toplama + normalleştirme ile komşu diskler yumuşakça harmanlanır, sıralama gerekmez. | Botsch ve ark. 2005, yüzey splatlama |
 | Canlı yüzey | Tarama sırasında taranan yüzey, kamera görüntüsünün üstünde yarı saydam **mesh** olarak görünür. Az gözlenen yerler **turuncu**, delikler taranmamış yerlerdir. Mesh artımlıdır: yalnızca değişen 8³ bloklar yeniden üretilir, sonuç tam mesh ile üçgeni üçgenine aynıdır (çatlaksız). | Polycam / RoomPlan canlı kapsama gösterimi |
 
 ### Doğrulama
@@ -60,6 +70,25 @@ kare doğrulama için ayrıldı):
 `npm run test:browser`, sahte bir WebXR oturumuyla gerçek sayfayı uçtan uca sınar: ham derinlik isteği,
 bayat kare atlama, Worker, kapsama rozetleri, sonuç ekranı, sunucuya kayıt/yükleme ve güvenlik kontrolleri.
 
+**Fotogerçekçi model** (`node test/splat.test.js`, dokulu sentetik oda; 10 cm dama + 2,5 cm ince desen):
+
+| Ölçüt | Splat | Önceki voksel renkli mesh |
+|---|---|---|
+| Konum hatası, medyan / %90 | 0,9 / 3,8 mm | 0,9 / 7,8 mm |
+| Renk hatası (0–255, ortalama mutlak) | **5,4** | 16,2 |
+| Yüzey örnek sayısı | 426 bin | 96 bin köşe |
+| Süre (88 anahtar kare, masaüstü) | 2,5 sn | |
+
+COLMAP dışa aktarımı ayrıca sınanır: splatlar `images.txt` pozları ve `cameras.txt` iç parametreleriyle
+izdüşürülünce uygulamanın kendi projeksiyonuyla 0,0002 piksel içinde aynı yere düşer.
+
+**Gerçek veri, yeni görüş** (`tools/tum_splat.js`, TUM fr1/room, 640×480 fotoğraflar, mercek bozulması düzeltilmiş):
+anahtar karelerin her 5.'si modele katılmaz; o açılardan model çizilip gerçek fotoğrafla karşılaştırılır (3DGS
+makalelerindeki ölçüt). Splat ortalama **16,5 dB PSNR**, voksel renkli mesh 15,8 dB; 23 görüşün 16'sında splat
+daha iyi. Mutlak değerin düşük olması bu veri kümesinden gelir: Kinect v1'de renk ve derinlik zaman uyumsuz,
+pozlama otomatik ve hareket bulanıklığı var. Eğitilmiş 3DGS aynı veride çok daha yüksek değer verir; telefonda
+eğitim yapılmadığı için bu bir **ön izleme kalitesidir**, eğitim için COLMAP veri seti dışa aktarılır.
+
 > Sentetik veri gerçek ARCore'dan daha temizdir. Gerçek cihazda beklenen doğruluk, ARCore derinliğinin
 > sınırıdır: 0,5–4 m'de tipik hata %1–3. Duvar düzlemlerine yapıştırma bu gürültünün çoğunu ortalar.
 
@@ -92,6 +121,8 @@ node server.js        # → https://TELEFON_IP:8080
 2. L biçimli ya da büyük odalarda her bölümün ortasına git ve orada da dön.
 3. Yüzeylere 1–3 m mesafede kal; bol ışık olsun. Düz beyaz duvar, cam ve ayna hatayı artırır.
 4. Tek oda için 1–3 dakika yeterli. Uzun taramada SLAM kayması birikebilir.
+5. Fotogerçekçi model için yüzeylere farklı açılardan ve önden bak; durup bakmak net fotoğraf demektir. Sayaçtaki
+   "foto" sayısı alınan anahtar kareleri gösterir.
 
 ## Çıktılar
 
@@ -102,6 +133,14 @@ node server.js        # → https://TELEFON_IP:8080
   Blender, SketchUp ve Sweet Home 3D'ye aktarmak için. Görüntüleyicide "Model: ham/temiz" ile karşılaştırılır.
 - **SVG**: ölçülü kat planı (1 m = 100 birim), tüm odalar, kapı yayları ve pencere sembolleri.
 - **DXF**: AutoCAD/LibreCAD/QCAD için kat planı (metre). Katmanlar: DUVAR, KAPI, PENCERE, ACIKLIK, YAZI.
+- **Splat PLY (3DGS)**: fotogerçekçi model, standart 3D Gaussian Splatting biçiminde (konum, normal, `f_dc` renk,
+  opaklık, ölçek, dönüş). [SuperSplat](https://superspl.at/editor) (tarayıcıda), LichtFeld Studio ve diğer 3DGS
+  görüntüleyicileri açar. Koordinatlar COLMAP kuralında (Y aşağı), metre. Uygulamaya geri yüklenince fotogerçekçi
+  görünümle açılır. Yalnızca DC renk vardır (bakış açısına göre değişen parlama yok).
+- **COLMAP veri seti (ZIP)**: `images/` (anahtar kare JPEG'leri), `sparse/0/cameras.txt`, `images.txt`
+  (ARCore pozları, metre), `points3D.txt` (başlangıç noktaları). NVIDIA ekran kartlı bir bilgisayarda
+  LichtFeld Studio, gsplat ya da Nerfstudio ile **gerçek 3DGS eğitimi** için doğrudan kullanılır; FeedForward
+  hattının ürettiği veri setinin aynısıdır, ama pozlar tahmin değil ölçümdür ve ölçek gerçek metredir.
 - **JSON**: oda oda alan, çevre, net duvar alanı, poligon köşeleri, her duvarın uzunluğu, kapı/pencere genişliği,
   denizlik ve üst kotu.
 
@@ -113,16 +152,19 @@ node server.js        # → https://TELEFON_IP:8080
 - Pencere için camdan ötesinin ya da üstte lentonun görülmesi gerekir; görülmezse "görünmeyen" denir.
 - Gerçek dünyada oda düzeni yalnızca tek bir veri kümesinde (TUM fr1/room) denendi. Bu kayıtta referans oda
   ölçüsü yok, yani gerçek odada alan doğruluğu henüz ölçülmedi. Telefonda deneme geri bildirimi gerekiyor.
+- Fotogerçekçi model eğitilmiş bir 3DGS değildir: renk her yüzey noktasında tek (bakış açısına göre değişmez),
+  ince nesneler (askı, kablo) kalın ya da eksik çıkabilir. Kalite ARCore'un poz doğruluğuna bağlıdır.
+- Kamera görüntüsü okunamayan cihazlarda (camera-access yok) fotogerçekçi model üretilmez; mesh renksiz kalır.
 - 1,2 m'den dar koridorlarda kapatma yarıçapı otomatik küçülür, ölçü doğruluğu düşebilir.
 
 ## Dosyalar
 
 - `index.html`: arayüz, WebXR döngüsü, mesh görüntüleyici
-- `tsdf-worker.js`: TSDF füzyonu ve mesh çıkarımı (Web Worker)
-- `scan-core.js`: TSDF, Surface Nets, oda analizi, temiz model, PLY/OBJ/SVG/DXF (tarayıcı, Worker ve Node'da ortak)
+- `tsdf-worker.js`: TSDF füzyonu, mesh çıkarımı, anahtar kareler ve splat üretimi (Web Worker)
+- `scan-core.js`: TSDF, Surface Nets, oda analizi, temiz model, splatlar, PLY/OBJ/SVG/DXF/3DGS/COLMAP/ZIP (tarayıcı, Worker ve Node'da ortak)
 - `server.js`: bağımlılıksız sunucu (`/api/scan`, `/api/scans`, `/api/capture`, isteğe bağlı HTTPS)
 - `test/`: sentetik sahne, çekirdek testi, tarayıcı testi
-- `tools/`: gerçek veri (TUM RGB-D) dönüştürücü ve doğrulama betiği
+- `tools/`: gerçek veri (TUM RGB-D) dönüştürücü, mesh doğrulaması (`tum_eval.js`), splat yeni görüş testi (`tum_splat.js`)
 
 ## Kaynaklar
 
@@ -131,5 +173,10 @@ node server.js        # → https://TELEFON_IP:8080
 - Chisel, mobilde TSDF: https://personalrobotics.cs.washington.edu/publications/dryanovski2017chisel.pdf
 - ARCore + TSDF (ISPRS 2022): https://isprs-archives.copernicus.org/articles/XLIII-B2-2022/201/2022/
 - TUM RGB-D veri kümesi (gerçek veri doğrulaması, `tools/`): https://cvg.cit.tum.de/data/datasets/rgbd-dataset
+- 3D Gaussian Splatting (Kerbl ve ark. 2023): https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/
+- 2D Gaussian Splatting (Huang ve ark. 2024): https://surfsplatting.github.io/
+- Yüzey splatlama (Botsch ve ark. 2005): https://www.graphics.rwth-aachen.de/publication/0123/
+- COLMAP metin biçimi: https://colmap.github.io/format.html
+- LichtFeld Studio: https://github.com/MrNeRF/LichtFeld-Studio
 - Apple RoomPlan: https://machinelearning.apple.com/research/roomplan
 - Polycam kat planı hattı: https://poly.cam/blog/how-we-turn-raw-spatial-data-into-a-floor-plan-you-can-build-from-inside-polycams-floor-plan-pipeline

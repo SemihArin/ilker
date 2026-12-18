@@ -23,6 +23,24 @@ function mockXR(REPEAT) {
     if (M[5] > M[10]) { const s = Math.sqrt(1 + M[5] - M[0] - M[10]) * 2; return { w: (M[8] - M[2]) / s, x: (M[4] + M[1]) / s, y: s / 4, z: (M[9] + M[6]) / s }; }
     const s = Math.sqrt(1 + M[10] - M[0] - M[5]) * 2; return { w: (M[1] - M[4]) / s, x: (M[8] + M[2]) / s, y: (M[9] + M[6]) / s, z: s / 4 };
   };
+  // Kamera görüntüsü: sahnenin dokulu çizimi (GL dokusu, satır 0 = alt). Pozlar arasında önbellekli.
+  let camCache = { i: -1, tex: null };
+  window.XRWebGLBinding = class {
+    constructor(s, gl) { this.gl = gl; }
+    getCameraImage(cam) {
+      const gl = this.gl;
+      if (camCache.i !== cam.i) {
+        const CW = 90, CH = 160, px = renderColor(scene, window.ScanCore, poses[cam.i], CW, CH, 1.15, 9 / 16); // eslint-disable-line no-undef
+        if (!camCache.tex) camCache.tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, camCache.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, CW, CH, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        camCache.i = cam.i; window.__camImages = (window.__camImages || 0) + 1;
+      }
+      return camCache.tex;
+    }
+  };
   function frameFor(n) {
     const i = Math.min(poses.length - 1, Math.floor(n / REPEAT));
     if (cache.i !== i) {
@@ -30,7 +48,7 @@ function mockXR(REPEAT) {
       cache = { i, r, q: quat(r.M) };
     }
     const { r, q } = cache, M = r.M;
-    const view = { projectionMatrix: r.P, transform: { matrix: M, inverse: { matrix: r.Vm }, orientation: q, position: { x: M[12], y: M[13], z: M[14] } } };
+    const view = { camera: { i, width: 360, height: 640 }, projectionMatrix: r.P, transform: { matrix: M, inverse: { matrix: r.Vm }, orientation: q, position: { x: M[12], y: M[13], z: M[14] } } };
     return {
       session,
       getViewerPose: () => ({ emulatedPosition: n < 10, views: [view] }),
@@ -43,7 +61,7 @@ function mockXR(REPEAT) {
   }
   const session = {
     depthUsage: "cpu-optimized", depthDataFormat: "luminance-alpha", depthType: "raw",
-    enabledFeatures: ["local", "depth-sensing", "dom-overlay", "hit-test"],
+    enabledFeatures: ["local", "depth-sensing", "dom-overlay", "hit-test", "camera-access"],
     renderState: {}, updateRenderState(s) { Object.assign(this.renderState, s); },
     async requestReferenceSpace() { return {}; },
     async requestHitTestSource() { return {}; },
@@ -113,7 +131,48 @@ function mockXR(REPEAT) {
 
   await page.click("#arFinish");
   await page.waitForSelector("#result:not(.hidden)", { timeout: 120000 });
+  await page.waitForFunction(() => current && current.splats, null, { timeout: 180000, polling: 500 }); // eslint-disable-line no-undef
   await page.waitForTimeout(400);
+  const sp = await page.evaluate(() => ({ n: current.splats.count, keys: current.keys.length, view: current.view, info: document.querySelector("#viewerInfo").textContent, blended: viewer.splat && viewer.splat.blended })); // eslint-disable-line no-undef
+  console.log("Splat:", sp);
+  assert(sp.keys >= 30 && sp.keys <= 250, "anahtar kare sayısı " + sp.keys);
+  assert(sp.n > 50000, "splat sayısı " + sp.n);
+  assert.strictEqual(sp.view, "foto", "splatlar hazır olunca fotogerçekçi görünüm açılmalı");
+  // Görüntüleyici gerçekten boyuyor mu: tuvalin ortasında arka plan dışı piksel oranı
+  const painted = await page.evaluate(() => { /* eslint-disable no-undef */
+    drawViewer(); const gl = viewer.gl, w = gl.drawingBufferWidth, h = gl.drawingBufferHeight, px = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let fg = 0, tot = 0; for (let i = 0; i < px.length; i += 16) { tot++; if (Math.abs(px[i] - 5) + Math.abs(px[i + 1] - 9) + Math.abs(px[i + 2] - 15) > 30) fg++; }
+    return { frac: fg / tot, err: gl.getError() };
+  });
+  console.log("Splat çizimi:", painted);
+  assert.strictEqual(painted.err, 0, "WebGL hatası (splat)");
+  assert(painted.frac > 0.2, "splat görünümü boş");
+  await page.screenshot({ path: path.join(shots, "result-foto.png") });
+  // Splat PLY ve COLMAP ZIP indir, doğrula
+  {
+    const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#dlSplat")]);
+    const buf = fs.readFileSync(await dl.path()), head = buf.subarray(0, 1200).toString("latin1");
+    assert(head.startsWith("ply\n") && head.includes("property float f_dc_0") && head.includes("property float rot_3"), "3DGS PLY başlığı");
+    assert.strictEqual(+head.match(/element vertex (\d+)/)[1], sp.n, "splat sayısı PLY");
+    const [dz] = await Promise.all([page.waitForEvent("download"), page.click("#dlColmap")]);
+    const zp = await dz.path(), cp = require("child_process");
+    const t = cp.spawnSync("unzip", ["-t", zp], { encoding: "utf8" });
+    assert(t.status === 0 && /No errors/.test(t.stdout), "COLMAP ZIP bozuk");
+    const list = cp.spawnSync("unzip", ["-l", zp], { encoding: "utf8" }).stdout;
+    assert.strictEqual((list.match(/images\/frame_\d+\.jpg/g) || []).length, sp.keys, "her anahtar kare için JPEG");
+    const imgs = cp.spawnSync("unzip", ["-p", zp, "sparse/0/images.txt"], { encoding: "utf8" }).stdout.split("\n").filter((l) => l && l[0] !== "#");
+    const cams = cp.spawnSync("unzip", ["-p", zp, "sparse/0/cameras.txt"], { encoding: "utf8" }).stdout.split("\n").filter((l) => l && l[0] !== "#");
+    assert.strictEqual(imgs.length, sp.keys); assert.strictEqual(cams.length, sp.keys);
+    const c0 = cams[0].split(" ");
+    assert.strictEqual(c0[1], "PINHOLE"); assert.strictEqual(+c0[2], 320, "görüntü genişliği");
+    // JPEG gerçekten 320 px genişlikte mi (SOF0 işaretçisi)
+    const jpg = cp.spawnSync("unzip", ["-p", zp, "images/frame_00001.jpg"], { maxBuffer: 1 << 24 }).stdout;
+    let o = 2, jw = 0, jh = 0;
+    while (o < jpg.length) { const mk = jpg[o + 1], len = jpg.readUInt16BE(o + 2); if (mk >= 0xc0 && mk <= 0xc2) { jh = jpg.readUInt16BE(o + 5); jw = jpg.readUInt16BE(o + 7); break; } o += 2 + len; }
+    assert.strictEqual(jw, +c0[2]); assert.strictEqual(jh, +c0[3]);
+    console.log("COLMAP ZIP:", { images: imgs.length, camera: cams[0], jpeg: [jw, jh] });
+  }
   const dims = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
   const walls = await page.$$eval("#wallTable tr", (rows) => rows.map((r) => r.textContent));
   console.log("Ölçüler:", dims); console.log("Duvarlar:", walls);
@@ -140,21 +199,30 @@ function mockXR(REPEAT) {
     const txt = require("fs").readFileSync(await dl.path(), "utf8");
     assert(txt.startsWith(head), btn + " içeriği");
   }
-  // Temiz model görünümü
+  // Görünümler: foto → ham → temiz → foto
+  await page.click("#vModel");
+  assert.strictEqual(await page.textContent("#vModel"), "Model: ham");
   await page.click("#vModel");
   assert.strictEqual(await page.textContent("#vModel"), "Model: temiz");
   await page.screenshot({ path: path.join(shots, "result-clean.png") });
   await page.click("#vModel");
+  assert.strictEqual(await page.textContent("#vModel"), "Model: foto");
+  await page.click("#vPath");
   await page.screenshot({ path: path.join(shots, "result.png"), fullPage: true });
 
   // Kaydet → listede → yeniden aç → aynı ölçüler
   await page.fill("#scanName", "test salon");
   await page.click("#saveServer");
   await page.waitForFunction(() => document.querySelector("#log").textContent.startsWith("Kaydedildi"));
-  const saved = (await page.textContent("#log")).match(/scans\/\S+\.ply/)[0];
+  const savedAll = (await page.textContent("#log")).match(/scans\/\S+\.ply/g), saved = savedAll[0];
+  assert.strictEqual(savedAll.length, 2, "mesh + splat kaydedilmeli");
   await page.click("#back");
   await page.waitForSelector("#scanList button");
-  await page.click("#scanList li:first-child button");
+  // splat dosyası: fotogerçekçi görünümle açılmalı
+  await page.click("#scanList li:has-text('_splat') button");
+  await page.waitForFunction(() => current && current.view === "foto" && document.querySelector("#resultTitle").textContent.includes("_splat")); // eslint-disable-line no-undef
+  await page.click("#back");
+  await page.click("#scanList li:not(:has-text('_splat')) button");
   await page.waitForFunction(() => document.querySelector("#resultTitle").textContent.includes("test_salon"));
   await page.waitForTimeout(300);
   const dims2 = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
@@ -172,7 +240,7 @@ function mockXR(REPEAT) {
   }
   assert.strictEqual(await status("/tsdf-worker.js"), 200);
   assert.deepStrictEqual(errors, [], "konsol hataları:\n" + errors.join("\n"));
-  fs.unlinkSync(path.join(__dirname, "..", saved));
+  for (const f of savedAll) fs.unlinkSync(path.join(__dirname, "..", f));
   await browser.close(); server.close();
   console.log("TARAYICI TESTİ GEÇTİ ·", shots);
 })().catch((e) => { console.error(e); process.exit(1); });

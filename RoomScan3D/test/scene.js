@@ -41,14 +41,46 @@ function makeScene(cfg) {
         if (ta > tb) { const s = ta; ta = tb; tb = s; }
         if (ta > t0) t0 = ta; if (tb < t1) t1 = tb;
       }
-      if (t0 <= t1 && t0 > 1e-6 && t0 < best) best = t0;
+      if (t0 <= t1 && t0 > 1e-6 && t0 < best) { best = t0; lastHit = bx; }
     }
     return best;
+  }
+  let lastHit = null;
+  // Doku: her kutuya taban rengi × 10 cm dama + 2.5 cm ince çizgiler (keskinlik ölçümü için)
+  const PAL = [[200, 170, 130], [235, 235, 230], [190, 80, 70], [70, 120, 190], [90, 160, 90], [220, 190, 60], [150, 110, 180], [60, 170, 170]];
+  function colorAtRoom(a, y, b, bi) {
+    const base = PAL[bi % PAL.length];
+    const ch = ((Math.floor(a * 10 + 1e-6) + Math.floor(y * 10 + 1e-6) + Math.floor(b * 10 + 1e-6)) & 1) ? 0.72 : 1.0;
+    const fine = (Math.floor(a * 40 + 1e-6) + Math.floor(y * 40 + 1e-6) + Math.floor(b * 40 + 1e-6)) & 1 ? 0.9 : 1.0;
+    return base.map((c) => Math.round(c * ch * fine));
+  }
+  // Dünya noktasının (yüzey üstü) gerçek rengi: en yakın kutu yüzeyi
+  function colorAt(x, y, z) {
+    const [a, b] = toRoom(x, z);
+    // en yakın kutu yüzeyindeki noktaya taşı (dokunun yüzeye dik koordinatı yüzey değerine eşit olsun)
+    let bestD = Infinity, bi = 0, q = null;
+    boxes.forEach((bx, i) => {
+      const lo = [bx.a0, bx.y0, bx.b0], hi = [bx.a1, bx.y1, bx.b1], p = [a, y, b];
+      const c = p.map((v, k) => Math.min(hi[k], Math.max(lo[k], v)));
+      let d = Math.hypot(c[0] - a, c[1] - y, c[2] - b);
+      if (d === 0) { // içeride: en yakın yüze
+        let bk = 0, bd = Infinity, bv = 0;
+        for (let k = 0; k < 3; k++) for (const f of [lo[k], hi[k]]) if (Math.abs(p[k] - f) < bd) { bd = Math.abs(p[k] - f); bk = k; bv = f; }
+        c[bk] = bv; d = bd;
+      } else for (let k = 0; k < 3; k++) if (Math.abs(c[k] - p[k]) > 0) c[k] = c[k] === lo[k] ? lo[k] : hi[k];
+      if (d < bestD) { bestD = d; bi = i; q = c; }
+    });
+    return colorAtRoom(q[0], q[1], q[2], bi);
+  }
+  function shade(o, d, t) {
+    const x = o[0] + d[0] * t, y = o[1] + d[1] * t, z = o[2] + d[2] * t;
+    const [a, b] = toRoom(x, z);
+    return colorAtRoom(a, y, b, boxes.indexOf(lastHit));
   }
   // Tarama yolu (oda koordinatlarında): dört durak (sonuncusu kapının ötesindeki 2. oda); her durakta 3 eğimde 360°
   const stops = [[1.4, 1.4], [3.6, 1.3], [1.6, 3.0], [1.2, 5.3]].map(([a, b]) => toWorld(a, b));
   // 2. oda: a∈[−0.9, 3.3], b∈[4.12, 6.5] → 4.2 × 2.38 = 9.996 m²
-  return { cfg, raycast, toWorld, toRoom, stops, expected: { area: 17.48, area2: 4.2 * 2.38, height: cfg.H, perimeter: 2 * (5 + 4), walls: 6 } };
+  return { cfg, raycast, shade, colorAt, toWorld, toRoom, stops, expected: { area: 17.48, area2: 4.2 * 2.38, height: cfg.H, perimeter: 2 * (5 + 4), walls: 6 } };
 }
 
 // Kamera pozları: [eye, yaw, pitch]
@@ -83,4 +115,20 @@ function renderDepth(scene, C, pose, W, H, fovy, aspect, rng) {
   return { data, M, Vm, P };
 }
 
-if (typeof module === "object" && module.exports) module.exports = { makeScene, scanPath, renderDepth, T_PORTRAIT, T_PORTRAIT_INV };
+
+// Aynı poz için kamera görüntüsü (RGBA, normView ızgarası, satır 0 = alt; readCamera ile aynı kural)
+function renderColor(scene, C, pose, CW, CH, fovy, aspect) {
+  const Vm = C.lookAt(pose.eye, [pose.eye[0] + Math.cos(pose.pitch) * Math.sin(pose.yaw), pose.eye[1] + Math.sin(pose.pitch), pose.eye[2] - Math.cos(pose.pitch) * Math.cos(pose.yaw)], [0, 1, 0]);
+  const M = C.invertRigid(Vm), th = Math.tan(fovy / 2), px = new Uint8Array(CW * CH * 4);
+  for (let r = 0; r < CH; r++) for (let c = 0; c < CW; c++) {
+    const nx = (c + 0.5) / CW, ny = 1 - (r + 0.5) / CH; // satır 0 = alt
+    const vx = (nx * 2 - 1) * th * aspect, vy = (1 - ny * 2) * th;
+    const d = [M[0] * vx + M[4] * vy - M[8], M[1] * vx + M[5] * vy - M[9], M[2] * vx + M[6] * vy - M[10]];
+    const t = scene.raycast(pose.eye, d), o = (r * CW + c) * 4;
+    if (isFinite(t)) { const col = scene.shade(pose.eye, d, t); px[o] = col[0]; px[o + 1] = col[1]; px[o + 2] = col[2]; }
+    px[o + 3] = 255;
+  }
+  return px;
+}
+
+if (typeof module === "object" && module.exports) module.exports = { makeScene, scanPath, renderDepth, renderColor, T_PORTRAIT, T_PORTRAIT_INV };
