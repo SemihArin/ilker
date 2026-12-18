@@ -239,6 +239,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         session?.setDisplayGeometry(rot, width, height)
     }
 
+    private val proj = FloatArray(16); private val view = FloatArray(16); private val mvp = FloatArray(16) // kare başına yeniden ayrılmaz
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
         val s = session ?: return
@@ -256,7 +257,6 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         } else {
             trackMsg = ""
             if (scanning && !finishing) try { process(frame, cam) } catch (e: Exception) { trackMsg = "Hata: ${e.message}" }
-            val proj = FloatArray(16); val view = FloatArray(16); val mvp = FloatArray(16)
             cam.getProjectionMatrix(proj, 0, 0.05f, 50f); cam.getViewMatrix(view, 0)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
             cloud.draw(mvp, viewH * 0.006f)
@@ -328,20 +328,20 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
 
     private fun record(frame: Frame, cam: Camera, t: Double, pose: FloatArray, depthImg: Image, confImg: Image, lensState: Int, afState: Int, full: Image? = null) {
         val W = depthImg.width; val H = depthImg.height
-        val dp = depthImg.planes[0]; val dbuf = dp.buffer.order(ByteOrder.LITTLE_ENDIAN)
+        val dp = depthImg.planes[0]
         val depth = ShortArray(W * H)
-        for (r in 0 until H) for (c in 0 until W) depth[r * W + c] = dbuf.getShort(r * dp.rowStride + c * dp.pixelStride)
-        val cp = confImg.planes[0]; val cbuf = cp.buffer
+        ImageOps.copyPlane16(dp.buffer, dp.rowStride, dp.pixelStride, W, H, depth) // toplu kopya (piksel başına çağrı yok)
+        val cp = confImg.planes[0]
         val conf = ByteArray(W * H)
-        for (r in 0 until H) for (c in 0 until W) conf[r * W + c] = cbuf.get(r * cp.rowStride + c * cp.pixelStride)
+        ImageOps.copyPlane8(cp.buffer, cp.rowStride, cp.pixelStride, W, H, conf)
         // Sanal oda: ham derinliğin boş ya da güvensiz pikselleri ARCore'un yoğun (düzgünleştirilmiş) derinliğiyle doldurulur.
         // Güven 50/255 → füzyonda düşük ağırlık; gerçek ölçüm olan ham piksel her zaman önceliklidir.
         if (full != null && full.width == W && full.height == H) {
-            val fp = full.planes[0]; val fb = fp.buffer.order(ByteOrder.LITTLE_ENDIAN)
-            for (r in 0 until H) for (c in 0 until W) {
-                val i = r * W + c
+            val fp = full.planes[0]
+            val dense = ShortArray(W * H); ImageOps.copyPlane16(fp.buffer, fp.rowStride, fp.pixelStride, W, H, dense)
+            for (i in 0 until W * H) {
                 if (depth[i].toInt() != 0 && (conf[i].toInt() and 255) >= 40) continue
-                val d = fb.getShort(r * fp.rowStride + c * fp.pixelStride).toInt() and 0xffff
+                val d = dense[i].toInt() and 0xffff
                 if (d in 300..4500) { depth[i] = d.toShort(); conf[i] = 50 }
             }
         }

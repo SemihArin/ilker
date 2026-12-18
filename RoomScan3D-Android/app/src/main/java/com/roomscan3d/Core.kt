@@ -112,13 +112,39 @@ object ImageOps {
     ): ByteArray {
         val out = ByteArray(w * h * 3 / 2)
         var o = 0
-        if (yPix == 1 && yRow == w) { y.position(0); y.get(out, 0, w * h); o = w * h }
+        val yb = y.duplicate(); val vb = v.duplicate()
+        // Hız: satır satır toplu kopya (piksel başına get() 2 MP'lik karede milyonlarca çağrı demek)
+        if (yPix == 1) for (r in 0 until h) { yb.position(r * yRow); yb.get(out, o, w); o += w }
         else for (r in 0 until h) for (c in 0 until w) out[o++] = y.get(r * yRow + c * yPix)
-        for (r in 0 until h / 2) for (c in 0 until w / 2) {
+        val hw = w / 2
+        // Çoğu cihazda V düzlemi (adım 2) zaten V,U,V,U… sırasında, yani NV21'in kendisi: satır başına tek kopya.
+        // Bu varsayım ilk satırda doğrulanır; tutmazsa güvenli yola dönülür.
+        val interleaved = uvPix == 2 && hw > 1 && v.limit() >= 2 * hw - 1 &&
+            (0 until hw - 1).all { c -> v.get(c * 2 + 1) == u.get(c * 2) }
+        if (interleaved) for (r in 0 until h / 2) {
+            val i = r * uvRow
+            vb.position(i); vb.get(out, o, 2 * hw - 1)
+            out[o + 2 * hw - 1] = u.get(i + 2 * (hw - 1)); o += 2 * hw
+        } else for (r in 0 until h / 2) for (c in 0 until hw) {
             val i = r * uvRow + c * uvPix
             out[o++] = v.get(i); out[o++] = u.get(i)
         }
         return out
+    }
+
+    /** 16 bit tek düzlemli görüntüyü (derinlik) diziye kopyala: adımlar sıkıysa tek toplu kopya. */
+    fun copyPlane16(buf: ByteBuffer, rowStride: Int, pixStride: Int, W: Int, H: Int, out: ShortArray) {
+        val b = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        if (pixStride == 2 && rowStride == W * 2) { b.position(0); b.asShortBuffer().get(out, 0, W * H); return }
+        if (pixStride == 2) { for (r in 0 until H) { b.position(r * rowStride); b.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(out, r * W, W) }; return }
+        for (r in 0 until H) for (c in 0 until W) out[r * W + c] = b.getShort(r * rowStride + c * pixStride)
+    }
+
+    /** 8 bit tek düzlemli görüntü (güven) için aynısı. */
+    fun copyPlane8(buf: ByteBuffer, rowStride: Int, pixStride: Int, W: Int, H: Int, out: ByteArray) {
+        val b = buf.duplicate()
+        if (pixStride == 1) { for (r in 0 until H) { b.position(r * rowStride); b.get(out, r * W, W) }; return }
+        for (r in 0 until H) for (c in 0 until W) out[r * W + c] = b.get(r * rowStride + c * pixStride)
     }
 
     /** Gri ton Laplace varyansı (keskinlik), Y düzleminden 2 piksel adımla. */
@@ -193,4 +219,37 @@ fun motion(a: FloatArray, b: FloatArray, dt: Double): Pair<Float, Float> {
     val ang = kotlin.math.acos(min(1f, max(-1f, (tr - 1f) / 2f)))
     val dx = b[12] - a[12]; val dy = b[13] - a[13]; val dz = b[14] - a[14]
     return (ang / dt).toFloat() to (sqrt(dx * dx + dy * dy + dz * dz) / dt).toFloat()
+}
+
+/** Kutulamasız (boxing) Long → Int açık adresli karma tablo: kare başına binlerce nokta eklerken çöp üretmez. */
+class LongIntMap(capacity: Int) {
+    private var cap = Integer.highestOneBit(max(16, capacity) * 2 - 1).coerceAtLeast(16)
+    private var keys = LongArray(cap)
+    private var vals = IntArray(cap)
+    private var used = BooleanArray(cap)
+    var size = 0; private set
+
+    private fun slot(k: Long): Int {
+        var h = (k xor (k ushr 29)) * -0x4b47d5b1b2d1f6dfL
+        h = h xor (h ushr 32)
+        return h.toInt() and (cap - 1)
+    }
+    /** Anahtarın değeri; yoksa -1. */
+    fun get(k: Long): Int {
+        var i = slot(k)
+        while (used[i]) { if (keys[i] == k) return vals[i]; i = (i + 1) and (cap - 1) }
+        return -1
+    }
+    fun put(k: Long, v: Int) {
+        if ((size + 1) * 2 > cap) grow()
+        var i = slot(k)
+        while (used[i]) { if (keys[i] == k) { vals[i] = v; return }; i = (i + 1) and (cap - 1) }
+        used[i] = true; keys[i] = k; vals[i] = v; size++
+    }
+    fun clear() { java.util.Arrays.fill(used, false); size = 0 }
+    private fun grow() {
+        val ok = keys; val ov = vals; val ou = used
+        cap *= 2; keys = LongArray(cap); vals = IntArray(cap); used = BooleanArray(cap); size = 0
+        for (i in ok.indices) if (ou[i]) put(ok[i], ov[i])
+    }
 }

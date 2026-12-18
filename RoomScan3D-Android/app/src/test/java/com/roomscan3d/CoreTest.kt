@@ -77,4 +77,41 @@ class CoreTest {
         assertTrue(p.isNovel(1.0, R))
         val (om, _) = motion(I, R, 0.5); assertEquals(yaw.toFloat() * 2, om, 1e-3f)
     }
+
+    @Test fun nv21InterleavedFastPathMatchesGeneric() {
+        // gerçek cihazlardaki gibi: U ve V düzlemleri aynı belleği bir bayt kaydırarak paylaşır (V,U,V,U…)
+        val w = 8; val h = 4; val yRow = 10; val uvRow = 10
+        val y = ByteBuffer.allocate(yRow * h); for (i in 0 until yRow * h) y.put(i, (i * 7).toByte())
+        val raw = ByteArray(uvRow * h / 2 + 1) { (it * 13 + 5).toByte() }
+        val v = ByteBuffer.wrap(raw, 0, raw.size - 1).slice(); val u = ByteBuffer.wrap(raw, 1, raw.size - 1).slice()
+        val out = ImageOps.toNV21(w, h, y, yRow, 1, u, v, uvRow, 2)
+        val exp = ArrayList<Byte>()
+        for (r in 0 until h) for (c in 0 until w) exp.add(y.get(r * yRow + c))
+        for (r in 0 until h / 2) for (c in 0 until w / 2) { val i = r * uvRow + c * 2; exp.add(v.get(i)); exp.add(u.get(i)) }
+        assertEquals(exp, out.toList())
+    }
+
+    @Test fun planeCopiesHandlePaddingAndPacking() {
+        val W = 5; val H = 3
+        for (row in listOf(W * 2, W * 2 + 6)) {
+            val b = ByteBuffer.allocate(row * H).order(ByteOrder.LITTLE_ENDIAN)
+            for (r in 0 until H) for (c in 0 until W) b.putShort(r * row + c * 2, (r * 100 + c + 1000).toShort())
+            val out = ShortArray(W * H); ImageOps.copyPlane16(b, row, 2, W, H, out)
+            for (r in 0 until H) for (c in 0 until W) assertEquals((r * 100 + c + 1000).toShort(), out[r * W + c])
+        }
+        val b8 = ByteBuffer.allocate(8 * H); for (i in 0 until 8 * H) b8.put(i, i.toByte())
+        val o8 = ByteArray(W * H); ImageOps.copyPlane8(b8, 8, 1, W, H, o8)
+        for (r in 0 until H) for (c in 0 until W) assertEquals((r * 8 + c).toByte(), o8[r * W + c])
+    }
+
+    @Test fun longIntMapMatchesHashMap() {
+        val m = LongIntMap(4); val ref = HashMap<Long, Int>(); val rnd = Random(3)
+        repeat(20000) {
+            val k = rnd.nextLong(-5000, 5000) * 1_000_003L
+            if (rnd.nextBoolean()) { val v = rnd.nextInt(1_000_000); m.put(k, v); ref[k] = v }
+            else assertEquals(ref[k] ?: -1, m.get(k))
+        }
+        assertEquals(ref.size, m.size)
+        m.clear(); assertEquals(0, m.size); assertEquals(-1, m.get(ref.keys.first()))
+    }
 }

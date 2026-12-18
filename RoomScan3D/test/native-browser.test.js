@@ -47,7 +47,8 @@ const { makeNativeRecording } = require("./native-rec.js");
       saveEnd: () => { saved.push({ name: cur.name, mime: cur.mime, head: atob(cur.b64[0] || "").slice(0, 8), n: cur.b64.length }); return "İndirilenler/RoomScan3D/" + cur.name; },
     };
   }, { id, meta });
-  await page.goto("http://localhost:8766/");
+  const WORKERS = +process.env.WORKERS || 3; // paralel füzyon (sonuç işçi sayısından bağımsız olmalı)
+  await page.goto("http://localhost:8766/?workers=" + WORKERS);
   await page.waitForSelector("#startNative:not(.hidden)");
   assert(await page.$eval("#startAR", (e) => e.classList.contains("hidden")), "WebXR düğmesi gizli olmalı");
   await page.click("#showCaps");
@@ -60,6 +61,9 @@ const { makeNativeRecording } = require("./native-rec.js");
   const dims = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
   const notes = await page.textContent("#dimsNote");
   console.log("Ölçüler:", dims);
+  const par = await page.evaluate(() => ({ n: AR.parallel, ms: Math.round(AR.importMs), feed: Math.round(AR.feedMs), worker: Math.round(AR.wms), shards: AR.shardBusy })); // eslint-disable-line no-undef
+  console.log("İçe aktarma:", par);
+  assert(par.n === (WORKERS >= 2 ? WORKERS : 0), "paralel işçi sayısı");
   const totKey = Object.keys(dims).find((k) => k.startsWith("Toplam taban alanı"));
   assert(totKey && totKey.includes("2 oda"), "iki oda");
   const num = (s) => parseFloat(s.replace(/\./g, "").replace(",", "."));

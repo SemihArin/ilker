@@ -66,6 +66,23 @@
      ================================================================ */
   const B = 8, B3 = B * B * B;
   // Eksen başına 17 bit → 51 bit tam sayı anahtar (Number için güvenli)
+  // Kenar (uçan piksel) maskesi: komşusuyla derinlik farkı büyük olan pikseller ön/arka plan karışımıdır
+  // (ToF/stereo sensörlerin hepsinde) → güncellemeye katılmaz. Güveni düşük pikseller geçersiz sayılır
+  // (yoksa her hatalı ölçüm komşularını da "kenar" yapar).
+  function edgeMask(depth, conf, W, H, minConf) {
+    const edge = new Uint8Array(W * H);
+    const ok = (i) => depth[i] > 0 && (!conf || conf[i] >= minConf);
+    for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+      const i = r * W + c, d = depth[i]; if (!ok(i)) continue;
+      const lim = 0.04 + 0.03 * d * d;
+      if ((c + 1 < W && ok(i + 1) && Math.abs(depth[i + 1] - d) > lim) || (r + 1 < H && ok(i + W) && Math.abs(depth[i + W] - d) > lim)) {
+        edge[i] = 1; if (c + 1 < W) edge[i + 1] = 1; if (r + 1 < H) edge[i + W] = 1;
+      }
+    }
+    return edge;
+  }
+  // Paralel füzyonda bloğun sahibi olan işçi: komşu bloklar farklı işçilere dağılır (yük dengesi)
+  const blockOwner = (x, y, z, n) => (((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) >>> 0) % n;
   const key3 = (x, y, z) => ((x + 65536) * 131072 + (y + 65536)) * 131072 + (z + 65536);
 
   class TSDFVolume {
@@ -79,6 +96,27 @@
       this.blocks = new Map();
       this.frames = 0;
       this.trajectory = []; // [x, z] — odadaki yürüyüş yolu (kat planı tohumları)
+      // Paralel füzyon: { i, n } verilirse bu hacim yalnızca blockOwner(...) === i olan blokları tutar.
+      // Bloklar birbirinden bağımsız güncellendiği için parçaların birleşimi tek işçinin sonucuyla birebir aynıdır.
+      this.shard = opts.shard || null;
+    }
+    // Blokları aktarılabilir düz dizilere çevir (işçiler arası sıfır kopya). Hacim boşalır.
+    exportBlocks() {
+      const n = this.blocks.size, xyz = new Int32Array(n * 3), t = new Float32Array(n * B3), w = new Float32Array(n * B3), rgb = new Uint8Array(n * B3 * 3);
+      let k = 0;
+      for (const b of this.blocks.values()) {
+        xyz[k * 3] = b.bx; xyz[k * 3 + 1] = b.by; xyz[k * 3 + 2] = b.bz;
+        t.set(b.t, k * B3); w.set(b.w, k * B3); rgb.set(b.rgb, k * B3 * 3); k++;
+      }
+      this.blocks = new Map(); this._chunks = null; this._dirty = new Set();
+      return { n, xyz, t, w, rgb };
+    }
+    importBlocks(e) {
+      for (let k = 0; k < e.n; k++) {
+        const b = this._block(e.xyz[k * 3], e.xyz[k * 3 + 1], e.xyz[k * 3 + 2], true);
+        b.t = e.t.subarray(k * B3, (k + 1) * B3); b.w = e.w.subarray(k * B3, (k + 1) * B3); b.rgb = e.rgb.subarray(k * B3 * 3, (k + 1) * B3 * 3);
+        if (this._dirty) this._dirty.add(b);
+      }
     }
     _block(bx, by, bz, create) {
       const k = key3(bx, by, bz);
@@ -100,16 +138,14 @@
        color: Uint8Array RGBA (CW×CH, normView ızgarası, satır 0 = alt), CW, CH, colorFlip
      }
     */
-    integrate(f) {
-      const { depth, W, H, T, Tinv, P, M } = f;
+    // Derinlik ölçümlerinin ±trunc çevresindeki blokları ziyaret et (tekrarlar olabilir)
+    _visitBlocks(f, Minv, visit) {
+      const { depth, W, H, Tinv, P, M } = f;
       const conf = f.conf || null, minConf = f.minConf ?? 40;
-      const Minv = f.Minv || invertRigid(M);
-      const vs = this.voxel, bs = vs * B, tr = this.trunc, minD = this.minDepth, maxD = this.maxDepth;
-      const stamp = ++this.frames;
-      const touched = [];
+      const bs = this.voxel * B, tr = this.trunc, minD = this.minDepth, maxD = this.maxDepth;
       const cx = M[12], cy = M[13], cz = M[14];
       const p = [0, 0, 0], w = [0, 0, 0];
-      // 1) Blok tahsisi: her derinlik ölçümünün ±trunc çevresi
+      let lqx = 1e9, lqy = 1e9, lqz = 1e9;
       for (let r = 0; r < H; r += 2) {
         for (let c = 0; c < W; c += 2) {
           const d = depth[r * W + c];
@@ -122,77 +158,103 @@
           let dx = w[0] - cx, dy = w[1] - cy, dz = w[2] - cz;
           const l = Math.hypot(dx, dy, dz) || 1; dx /= l; dy /= l; dz /= l;
           for (let s = -tr; s <= tr + 1e-9; s += tr) {
-            const b = this._block(Math.floor((w[0] + dx * s) / bs), Math.floor((w[1] + dy * s) / bs), Math.floor((w[2] + dz * s) / bs), true);
-            if (b.stamp !== stamp) { b.stamp = stamp; touched.push(b); }
+            const qx = Math.floor((w[0] + dx * s) / bs), qy = Math.floor((w[1] + dy * s) / bs), qz = Math.floor((w[2] + dz * s) / bs);
+            if (qx === lqx && qy === lqy && qz === lqz) continue; // komşu pikseller çoğunlukla aynı bloğa düşer
+            lqx = qx; lqy = qy; lqz = qz;
+            visit(qx, qy, qz);
           }
         }
       }
+    }
+    // Yürüyüş yolu (25 cm'de bir)
+    addTrajectory(M) {
+      const cx = M[12], cz = M[14], tl = this.trajectory[this.trajectory.length - 1];
+      if (!tl || Math.hypot(tl[0] - cx, tl[1] - cz) > 0.25) this.trajectory.push([cx, cz]);
+    }
+    // Paralel füzyon planı: n parçanın her biri için bu karede güncellenecek blok listesi + ortak kenar maskesi
+    planFrame(f, n) {
+      const seen = new Set(), lists = Array.from({ length: n }, () => []);
+      this._visitBlocks(f, null, (x, y, z) => {
+        const k = key3(x, y, z); if (seen.has(k)) return; seen.add(k);
+        lists[blockOwner(x, y, z, n)].push(x, y, z);
+      });
+      const edge = this.edgeFilter !== false ? edgeMask(f.depth, f.conf || null, f.W, f.H, f.minConf ?? 40) : null;
+      return { lists: lists.map((l) => Int32Array.from(l)), edge };
+    }
+    integrate(f) {
+      const { depth, W, H, T, Tinv, P, M } = f;
+      const conf = f.conf || null, minConf = f.minConf ?? 40;
+      const Minv = f.Minv || invertRigid(M);
+      const vs = this.voxel, bs = vs * B, tr = this.trunc, minD = this.minDepth, maxD = this.maxDepth;
+      const stamp = ++this.frames;
+      const touched = [];
+      const cx = M[12], cy = M[13], cz = M[14];
+      const shard = this.shard || null;
+      // 1) Blok tahsisi: her derinlik ölçümünün ±trunc çevresi. Paralel füzyonda ana işçi bunu bir kez yapıp
+      // her parçaya kendi blok listesini ve kenar maskesini gönderir (f.plan); parçalar yalnızca vokselleri günceller.
+      if (f.plan) {
+        const L = f.plan.blocks;
+        for (let k = 0; k < L.length; k += 3) { const b = this._block(L[k], L[k + 1], L[k + 2], true); if (b.stamp !== stamp) { b.stamp = stamp; touched.push(b); } }
+      } else this._visitBlocks(f, Minv, (qx, qy, qz) => {
+        if (shard && blockOwner(qx, qy, qz, shard.n) !== shard.i) return; // paralel füzyon: bu blok başka işçinin
+        const b = this._block(qx, qy, qz, true);
+        if (b.stamp !== stamp) { b.stamp = stamp; touched.push(b); }
+      });
       if (!this._dirty) this._dirty = new Set();
-      for (const b of touched) this._dirty.add(b);
-      // 1b) Kenar (uçan piksel) maskesi: komşusuyla derinlik farkı büyük olan pikseller ön/arka plan
-      // karışımıdır (ToF/stereo sensörlerin hepsinde) → güncellemeye katılmaz.
-      let edge = null;
-      if (this.edgeFilter !== false) {
-        edge = new Uint8Array(W * H);
-        // güveni düşük pikseller geçersiz sayılır (yoksa her hatalı ölçüm komşularını da "kenar" yapar)
-        const ok = (i) => depth[i] > 0 && (!conf || conf[i] >= minConf);
-        for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
-          const i = r * W + c, d = depth[i]; if (!ok(i)) continue;
-          const lim = 0.04 + 0.03 * d * d;
-          if ((c + 1 < W && ok(i + 1) && Math.abs(depth[i + 1] - d) > lim) || (r + 1 < H && ok(i + W) && Math.abs(depth[i + W] - d) > lim)) {
-            edge[i] = 1; if (c + 1 < W) edge[i + 1] = 1; if (r + 1 < H) edge[i + W] = 1;
-          }
-        }
-      }
+      // 1b) Kenar (uçan piksel) maskesi
+      const edge = f.plan ? f.plan.edge : this.edgeFilter !== false ? edgeMask(depth, conf, W, H, minConf) : null;
       // 2) Projektif TSDF güncellemesi: her vokseli derinlik görüntüsüne izdüşür
       const color = f.color, CW = f.CW, CH = f.CH, flip = !!f.colorFlip;
       const colorBand = tr * 0.6;
       let updated = 0;
+      // Kamera uzayı ve kırpma uzayı koordinatları x boyunca doğrusal: satır başında bir kez hesaplanıp adım adım ilerletilir
+      // (voksel başına 1 bölme). Görüntü ızgarasına geçiş (T) de doğrusal olduğundan nx,ny yerine doğrudan u,v adımlanır.
+      const A0 = P[0] * Minv[0] + P[4] * Minv[1] + P[8] * Minv[2], A1 = P[0] * Minv[4] + P[4] * Minv[5] + P[8] * Minv[6], A2 = P[0] * Minv[8] + P[4] * Minv[9] + P[8] * Minv[10], A3 = P[0] * Minv[12] + P[4] * Minv[13] + P[8] * Minv[14] + P[12];
+      const B0 = P[1] * Minv[0] + P[5] * Minv[1] + P[9] * Minv[2], B1 = P[1] * Minv[4] + P[5] * Minv[5] + P[9] * Minv[6], B2 = P[1] * Minv[8] + P[5] * Minv[9] + P[9] * Minv[10], B3c = P[1] * Minv[12] + P[5] * Minv[13] + P[9] * Minv[14] + P[13];
+      const W0 = P[3] * Minv[0] + P[7] * Minv[1] + P[11] * Minv[2], W1 = P[3] * Minv[4] + P[7] * Minv[5] + P[11] * Minv[6], W2 = P[3] * Minv[8] + P[7] * Minv[9] + P[11] * Minv[10], W3 = P[3] * Minv[12] + P[7] * Minv[13] + P[11] * Minv[14] + P[15];
+      const Z0 = -Minv[2], Z1 = -Minv[6], Z2 = -Minv[10], Z3 = -Minv[14];
+      const T0 = T[0], T1 = T[1], T4 = T[4], T5 = T[5], T12 = T[12], T13 = T[13];
+      const dA = A0 * vs, dB = B0 * vs, dW = W0 * vs, dZ = Z0 * vs;
       for (const b of touched) {
-        const ox = b.bx * B, oy = b.by * B, oz = b.bz * B;
-        for (let z = 0; z < B; z++) for (let y = 0; y < B; y++) for (let x = 0; x < B; x++) {
-          const X = (ox + x + 0.5) * vs, Y = (oy + y + 0.5) * vs, Z = (oz + z + 0.5) * vs;
-          const px = Minv[0] * X + Minv[4] * Y + Minv[8] * Z + Minv[12];
-          const py = Minv[1] * X + Minv[5] * Y + Minv[9] * Z + Minv[13];
-          const pz = Minv[2] * X + Minv[6] * Y + Minv[10] * Z + Minv[14];
-          const zc = -pz;
-          if (zc < minD) continue;
-          const clx = P[0] * px + P[4] * py + P[8] * pz + P[12];
-          const cly = P[1] * px + P[5] * py + P[9] * pz + P[13];
-          const clw = P[3] * px + P[7] * py + P[11] * pz + P[15];
-          const nx = (clx / clw + 1) * 0.5, ny = (1 - cly / clw) * 0.5;
-          if (!(nx >= 0 && nx < 1 && ny >= 0 && ny < 1)) continue;
-          const u = T[0] * nx + T[4] * ny + T[12], v = T[1] * nx + T[5] * ny + T[13];
-          const col = Math.floor(u * W), row = Math.floor(v * H);
-          if (col < 0 || col >= W || row < 0 || row >= H) continue;
-          const d = depth[row * W + col];
-          if (!(d > minD && d < maxD) || (edge && edge[row * W + col])) continue;
-          // ARCore ham derinlik güveni (yalnızca yerel uygulamada; WebXR vermez): düşük güvenli ölçüm atılır, kalanı ağırlıklanır
-          let cw = 1;
-          if (conf) { const q = conf[row * W + col]; if (q < minConf) continue; cw = q / 255; }
-          const sdf = d - zc;
-          if (sdf < -tr) continue; // yüzeyin çok arkası: gözlenmedi
-          const val = sdf >= tr ? 1 : sdf / tr;
-          // ARCore derinlik hatası mesafeyle büyür → yakın ölçümler daha ağır
-          const wm = Math.min(1, Math.max(0.1, 1.5 / (d * d))) * cw;
-          const i = (z * B + y) * B + x;
-          const w0 = b.w[i], nw = w0 + wm;
-          b.t[i] = (b.t[i] * w0 + val * wm) / nw;
-          b.w[i] = Math.min(nw, this.maxWeight);
-          updated++;
-          if (color && sdf < colorBand && sdf > -colorBand) {
-            let ccx = Math.floor(nx * CW), ccy = flip ? Math.floor(ny * CH) : Math.floor((1 - ny) * CH);
-            if (ccx >= CW) ccx = CW - 1; if (ccy >= CH) ccy = CH - 1; if (ccy < 0) ccy = 0;
-            const o = (ccy * CW + ccx) * 4, a = wm / nw, j = i * 3;
-            b.rgb[j] += (color[o] - b.rgb[j]) * a;
-            b.rgb[j + 1] += (color[o + 1] - b.rgb[j + 1]) * a;
-            b.rgb[j + 2] += (color[o + 2] - b.rgb[j + 2]) * a;
+        const ox = b.bx * B, oy = b.by * B, oz = b.bz * B, bt = b.t, bw = b.w, brgb = b.rgb;
+        for (let z = 0; z < B; z++) for (let y = 0; y < B; y++) {
+          const X0 = (ox + 0.5) * vs, Y = (oy + y + 0.5) * vs, Z = (oz + z + 0.5) * vs;
+          let ca = A0 * X0 + A1 * Y + A2 * Z + A3, cb = B0 * X0 + B1 * Y + B2 * Z + B3c, cw = W0 * X0 + W1 * Y + W2 * Z + W3, zc = Z0 * X0 + Z1 * Y + Z2 * Z + Z3;
+          for (let x = 0; x < B; x++, ca += dA, cb += dB, cw += dW, zc += dZ) {
+            if (zc < minD) continue;
+            const iw = 1 / cw, nx = (ca * iw + 1) * 0.5, ny = (1 - cb * iw) * 0.5;
+            if (!(nx >= 0 && nx < 1 && ny >= 0 && ny < 1)) continue;
+            const u = T0 * nx + T4 * ny + T12, v = T1 * nx + T5 * ny + T13;
+            const col = Math.floor(u * W), row = Math.floor(v * H);
+            if (col < 0 || col >= W || row < 0 || row >= H) continue;
+            const pi = row * W + col, d = depth[pi];
+            if (!(d > minD && d < maxD) || (edge && edge[pi])) continue;
+            // ARCore ham derinlik güveni (yalnızca yerel uygulamada; WebXR vermez): düşük güvenli ölçüm atılır, kalanı ağırlıklanır
+            let cwt = 1;
+            if (conf) { const q = conf[pi]; if (q < minConf) continue; cwt = q / 255; }
+            const sdf = d - zc;
+            if (sdf < -tr) continue; // yüzeyin çok arkası: gözlenmedi
+            const val = sdf >= tr ? 1 : sdf / tr;
+            // ARCore derinlik hatası mesafeyle büyür → yakın ölçümler daha ağır
+            const wm = Math.min(1, Math.max(0.1, 1.5 / (d * d))) * cwt;
+            const i = (z * B + y) * B + x;
+            const w0 = bw[i], nw = w0 + wm;
+            bt[i] = (bt[i] * w0 + val * wm) / nw;
+            bw[i] = Math.min(nw, this.maxWeight);
+            updated++;
+            if (color && sdf < colorBand && sdf > -colorBand) {
+              let ccx = Math.floor(nx * CW), ccy = flip ? Math.floor(ny * CH) : Math.floor((1 - ny) * CH);
+              if (ccx >= CW) ccx = CW - 1; if (ccy >= CH) ccy = CH - 1; if (ccy < 0) ccy = 0;
+              const o = (ccy * CW + ccx) * 4, a = wm / nw, j = i * 3;
+              brgb[j] += (color[o] - brgb[j]) * a;
+              brgb[j + 1] += (color[o + 1] - brgb[j + 1]) * a;
+              brgb[j + 2] += (color[o + 2] - brgb[j + 2]) * a;
+            }
           }
         }
+        this._dirty.add(b);
       }
-      // Yürüyüş yolu (25 cm'de bir)
-      const tl = this.trajectory[this.trajectory.length - 1];
-      if (!tl || Math.hypot(tl[0] - cx, tl[1] - cz) > 0.25) this.trajectory.push([cx, cz]);
+      this.addTrajectory(M);
       return { blocks: touched.length, voxels: updated };
     }
 
@@ -282,9 +344,6 @@
     extractMesh(opts = {}) {
       const minW = opts.minWeight ?? 0.5;
       const vs = this.voxel;
-      const cellVert = new Map();
-      const P = [], N = [], Cl = [];
-      const cells = []; // [gx, gy, gz, signMask-bits için köşe değerleri v0,vx,vy,vz]
       const val = new Float32Array(8), wt = new Float32Array(8), rgbs = new Float32Array(24);
       const nb = new Array(8);
       const CORN = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]];
@@ -305,37 +364,59 @@
         }
         work = m;
       } else work = new Map([...this.blocks.values()].map((b) => [b, null]));
-      const W8 = opts.weights ? [] : null;
+      // Hız: köşe/üçgen dizileri büyüyen typed array; hücre→köşe eşlemesi blok başına Int32Array(512)
+      // (sayısal Map anahtarları yerine), köşe okumaları blok içinde doğrudan indeksle.
+      let cap = 1 << 14, nV = 0;
+      let P = new Float64Array(cap * 3), N = new Float32Array(cap * 3), Cl = new Float32Array(cap * 3), W8 = opts.weights ? new Float32Array(cap) : null;
+      const grow = () => {
+        cap *= 2;
+        const g = (a, n) => { const r = new a.constructor(n); r.set(a); return r; };
+        P = g(P, cap * 3); N = g(N, cap * 3); Cl = g(Cl, cap * 3); if (W8) W8 = g(W8, cap);
+      };
+      const vtabs = new Map(), cb8 = new Array(8), ci8 = new Int32Array(8);
+      let cells = new Float64Array(1 << 14), nC = 0;
       const cellOwner = [], triOwner = own ? [] : null;
+      const CX = Int8Array.from(CORN.map((q) => q[0])), CY = Int8Array.from(CORN.map((q) => q[1])), CZ = Int8Array.from(CORN.map((q) => q[2]));
+      const EA = Int8Array.from(EDGES.map((e) => e[0])), EC = Int8Array.from(EDGES.map((e) => e[1]));
       for (const [b, edgeOnly] of work) {
         // komşu bloklar (+x, +y, +z birleşimleri)
         for (let c = 0; c < 8; c++) nb[c] = c === 0 ? b : this._block(b.bx + (c & 1), b.by + ((c >> 1) & 1), b.bz + ((c >> 2) & 1), false);
         const isOwn = !own || own.has(b);
+        const bt = b.t, bw = b.w;
+        let vt = null;
         for (let z = 0; z < B; z++) for (let y = 0; y < B; y++) for (let x = 0; x < B; x++) {
+          // hızlı ret: hücrenin ilk köşesi boş alan / gözlenmemişse hücre yüzey içermez
+          const i0 = (z * B + y) * B + x, t0 = bt[i0];
+          if (bw[i0] < minW || t0 >= 0.999 || t0 <= -0.999) continue;
           if (edgeOnly && !edgeOnly.some(([dx, dy, dz]) => (!dx || x === B - 1) && (!dy || y === B - 1) && (!dz || z === B - 1))) continue;
           let ok = true, neg = 0;
-          for (let c = 0; c < 8 && ok; c++) {
-            let X = x + CORN[c][0], Y = y + CORN[c][1], Z = z + CORN[c][2], s = 0;
-            if (X === B) { X = 0; s |= 1; } if (Y === B) { Y = 0; s |= 2; } if (Z === B) { Z = 0; s |= 4; }
-            const bb = nb[s];
-            if (!bb) { ok = false; break; }
+          const inner = x < B - 1 && y < B - 1 && z < B - 1;
+          for (let c = 0; c < 8; c++) {
+            let X = x + CX[c], Y = y + CY[c], Z = z + CZ[c], bb = b;
+            if (!inner) {
+              let s = 0;
+              if (X === B) { X = 0; s |= 1; } if (Y === B) { Y = 0; s |= 2; } if (Z === B) { Z = 0; s |= 4; }
+              bb = nb[s];
+              if (!bb) { ok = false; break; }
+            }
             const i = (Z * B + Y) * B + X;
             const w = bb.w[i], t = bb.t[i];
             if (w < minW || t >= 0.999 || t <= -0.999) { ok = false; break; }
-            val[c] = t; wt[c] = w;
-            rgbs[c * 3] = bb.rgb[i * 3]; rgbs[c * 3 + 1] = bb.rgb[i * 3 + 1]; rgbs[c * 3 + 2] = bb.rgb[i * 3 + 2];
+            val[c] = t; wt[c] = w; cb8[c] = bb; ci8[c] = i;
             if (t < 0) neg++;
           }
           if (!ok || neg === 0 || neg === 8) continue;
+          // renk yalnızca yüzey geçen hücrelerde okunur (bant içindeki hücrelerin çoğu işaret değiştirmez)
+          for (let c = 0; c < 8; c++) { const rg = cb8[c].rgb, i3 = ci8[c] * 3; rgbs[c * 3] = rg[i3]; rgbs[c * 3 + 1] = rg[i3 + 1]; rgbs[c * 3 + 2] = rg[i3 + 2]; }
           // köşe konumu: işaret değiştiren kenarlardaki sıfır geçişlerinin ortalaması
           let sx = 0, sy = 0, sz = 0, cnt = 0, r = 0, g = 0, bl = 0;
-          for (const [a, c] of EDGES) {
-            const va = val[a], vc = val[c];
+          for (let e = 0; e < 12; e++) {
+            const a = EA[e], c = EC[e], va = val[a], vc = val[c];
             if ((va < 0) === (vc < 0)) continue;
             const t = va / (va - vc);
-            sx += CORN[a][0] + (CORN[c][0] - CORN[a][0]) * t;
-            sy += CORN[a][1] + (CORN[c][1] - CORN[a][1]) * t;
-            sz += CORN[a][2] + (CORN[c][2] - CORN[a][2]) * t;
+            sx += CX[a] + (CX[c] - CX[a]) * t;
+            sy += CY[a] + (CY[c] - CY[a]) * t;
+            sz += CZ[a] + (CZ[c] - CZ[a]) * t;
             r += rgbs[a * 3] * (1 - t) + rgbs[c * 3] * t;
             g += rgbs[a * 3 + 1] * (1 - t) + rgbs[c * 3 + 1] * t;
             bl += rgbs[a * 3 + 2] * (1 - t) + rgbs[c * 3 + 2] * t;
@@ -343,33 +424,49 @@
           }
           const gx = b.bx * B + x, gy = b.by * B + y, gz = b.bz * B + z;
           // normal: TSDF gradyanı (boş alana, yani kameraya doğru)
-          let nxg = (val[1] + val[3] + val[5] + val[7]) - (val[0] + val[2] + val[4] + val[6]);
-          let nyg = (val[2] + val[3] + val[6] + val[7]) - (val[0] + val[1] + val[4] + val[5]);
-          let nzg = (val[4] + val[5] + val[6] + val[7]) - (val[0] + val[1] + val[2] + val[3]);
+          const nxg = (val[1] + val[3] + val[5] + val[7]) - (val[0] + val[2] + val[4] + val[6]);
+          const nyg = (val[2] + val[3] + val[6] + val[7]) - (val[0] + val[1] + val[4] + val[5]);
+          const nzg = (val[4] + val[5] + val[6] + val[7]) - (val[0] + val[1] + val[2] + val[3]);
           const nl = Math.hypot(nxg, nyg, nzg) || 1;
-          cellVert.set(key3(gx, gy, gz), P.length / 3);
-          P.push((gx + 0.5 + sx / cnt) * vs, (gy + 0.5 + sy / cnt) * vs, (gz + 0.5 + sz / cnt) * vs);
-          N.push(nxg / nl, nyg / nl, nzg / nl);
-          Cl.push(r / cnt, g / cnt, bl / cnt);
-          if (W8) W8.push(Math.min(wt[0], wt[1], wt[2], wt[3], wt[4], wt[5], wt[6], wt[7]));
-          if (isOwn) { cells.push(gx, gy, gz, val[0], val[1], val[2], val[4]); if (own) cellOwner.push(b); }
+          if (!vt) { vt = new Int32Array(B3).fill(-1); vtabs.set(key3(b.bx, b.by, b.bz), vt); }
+          vt[i0] = nV;
+          if (nV === cap) grow();
+          const o = nV * 3;
+          P[o] = (gx + 0.5 + sx / cnt) * vs; P[o + 1] = (gy + 0.5 + sy / cnt) * vs; P[o + 2] = (gz + 0.5 + sz / cnt) * vs;
+          N[o] = nxg / nl; N[o + 1] = nyg / nl; N[o + 2] = nzg / nl;
+          Cl[o] = r / cnt; Cl[o + 1] = g / cnt; Cl[o + 2] = bl / cnt;
+          if (W8) W8[nV] = Math.min(wt[0], wt[1], wt[2], wt[3], wt[4], wt[5], wt[6], wt[7]);
+          nV++;
+          if (isOwn) {
+            if (nC + 7 > cells.length) { const r2 = new Float64Array(cells.length * 2); r2.set(cells); cells = r2; }
+            cells[nC] = gx; cells[nC + 1] = gy; cells[nC + 2] = gz; cells[nC + 3] = val[0]; cells[nC + 4] = val[1]; cells[nC + 5] = val[2]; cells[nC + 6] = val[4]; nC += 7;
+            if (own) cellOwner.push(b);
+          }
         }
       }
       // Yüzler: hücrenin alt köşesinden çıkan +x, +y, +z kenarları
-      const I = [];
-      const get = (x, y, z) => cellVert.get(key3(x, y, z));
+      let I = new Uint32Array(1 << 15), nI = 0;
+      let lbx = 1e9, lby = 1e9, lbz = 1e9, ltab = null;
+      const get = (x, y, z) => {
+        const bx = x >> 3, by = y >> 3, bz = z >> 3;
+        if (bx !== lbx || by !== lby || bz !== lbz) { lbx = bx; lby = by; lbz = bz; ltab = vtabs.get(key3(bx, by, bz)) || null; }
+        if (!ltab) return -1;
+        return ltab[((z & 7) * B + (y & 7)) * B + (x & 7)];
+      };
       const quad = (a, b, c, d, axis, positive) => {
-        if (a === undefined || b === undefined || c === undefined || d === undefined) return;
+        if (a < 0 || b < 0 || c < 0 || d < 0) return;
         // yönelim: yüz normali gradyanla (boş alana doğru) aynı yönde olsun
         const ax = P[a * 3], ay = P[a * 3 + 1], az = P[a * 3 + 2];
         const ux = P[b * 3] - ax, uy = P[b * 3 + 1] - ay, uz = P[b * 3 + 2] - az;
         const wx = P[c * 3] - ax, wy = P[c * 3 + 1] - ay, wz = P[c * 3 + 2] - az;
-        const cr = [uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx][axis];
-        if ((cr > 0) === positive) I.push(a, b, c, a, c, d); else I.push(a, c, b, a, d, c);
+        const cr = axis === 0 ? uy * wz - uz * wy : axis === 1 ? uz * wx - ux * wz : ux * wy - uy * wx;
+        if (nI + 6 > I.length) { const r2 = new Uint32Array(I.length * 2); r2.set(I); I = r2; }
+        if ((cr > 0) === positive) { I[nI++] = a; I[nI++] = b; I[nI++] = c; I[nI++] = a; I[nI++] = c; I[nI++] = d; }
+        else { I[nI++] = a; I[nI++] = c; I[nI++] = b; I[nI++] = a; I[nI++] = d; I[nI++] = c; }
         if (triOwner) triOwner.push(curOwner, curOwner);
       };
       let curOwner = null;
-      for (let k = 0; k < cells.length; k += 7) {
+      for (let k = 0; k < nC; k += 7) {
         if (triOwner) curOwner = cellOwner[k / 7];
         const gx = cells[k], gy = cells[k + 1], gz = cells[k + 2], v0 = cells[k + 3], vx = cells[k + 4], vy = cells[k + 5], vz = cells[k + 6];
         // +x kenarı: (gx,gy,gz)-(gx+1,gy,gz); paylaşan hücreler y,z yönünde -1
@@ -377,12 +474,13 @@
         if ((v0 < 0) !== (vy < 0)) quad(get(gx, gy, gz), get(gx, gy, gz - 1), get(gx - 1, gy, gz - 1), get(gx - 1, gy, gz), 1, vy > v0);
         if ((v0 < 0) !== (vz < 0)) quad(get(gx, gy, gz), get(gx - 1, gy, gz), get(gx - 1, gy - 1, gz), get(gx, gy - 1, gz), 2, vz > v0);
       }
+      const col8 = new Uint8Array(nV * 3);
+      for (let i = 0; i < nV * 3; i++) { const c = Math.round(Cl[i]); col8[i] = c < 0 ? 0 : c > 255 ? 255 : c; }
       let mesh = {
-        pos: Float32Array.from(P), nor: Float32Array.from(N),
-        col: Uint8Array.from(Cl, (c) => Math.max(0, Math.min(255, Math.round(c)))),
-        idx: Uint32Array.from(I), vcount: P.length / 3, tcount: I.length / 3,
+        pos: Float32Array.from(P.subarray(0, nV * 3)), nor: N.slice(0, nV * 3), col: col8,
+        idx: I.slice(0, nI), vcount: nV, tcount: nI / 3,
       };
-      if (W8) mesh.wgt = Float32Array.from(W8);
+      if (W8) mesh.wgt = W8.slice(0, nV);
       if (triOwner) mesh.triOwner = triOwner;
       if (opts.clean !== false && !own) mesh = removeSmallComponents(mesh, opts.minComponent);
       return mesh;
@@ -534,16 +632,19 @@
     }
     if (wallIdx.length < 200) return { ok: false, reason: "Duvarlar yeterince taranmadı." };
     let angle = 0;
+    // normal açıları ve 4θ trigonometrisi bir kez hesaplanır (üç geçişte yeniden kullanılır)
+    const TH = new Float64Array(wallIdx.length), C4 = new Float64Array(wallIdx.length), S4 = new Float64Array(wallIdx.length);
+    wallIdx.forEach((i, k) => { const th = Math.atan2(nor[i * 3 + 2], nor[i * 3]); TH[k] = th; C4[k] = Math.cos(4 * th); S4[k] = Math.sin(4 * th); });
     for (let pass = 0; pass < 3; pass++) {
       let c4 = 0, s4 = 0;
-      for (const i of wallIdx) {
-        const th = Math.atan2(nor[i * 3 + 2], nor[i * 3]);
+      for (let k = 0; k < TH.length; k++) {
+        const th = TH[k];
         if (pass > 0) { // yalnızca eksene yakın normaller (eğik duvar/mobilya etkisini azalt)
           let d = (((th - angle) % (Math.PI / 2)) + Math.PI / 2) % (Math.PI / 2);
           if (d > Math.PI / 4) d -= Math.PI / 2;
           if (Math.abs(d) > (pass === 1 ? 0.25 : 0.12)) continue;
         }
-        c4 += Math.cos(4 * th); s4 += Math.sin(4 * th);
+        c4 += C4[k]; s4 += S4[k];
       }
       angle = Math.atan2(s4, c4) / 4;
     }
@@ -726,10 +827,10 @@
       for (let y = 0; y < GH; y++) { seedOut(y * GW); seedOut(y * GW + GW - 1); }
       while (st.length) {
         const k = st.pop(), x = k % GW, y = (k - x) / GW;
-        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-          const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= GW || Y >= GH) continue;
-          const j = Y * GW + X; if (core[j] || outside[j]) continue; outside[j] = 1; st.push(j);
-        }
+        if (x + 1 < GW && !core[k + 1] && !outside[k + 1]) { outside[k + 1] = 1; st.push(k + 1); }
+        if (x > 0 && !core[k - 1] && !outside[k - 1]) { outside[k - 1] = 1; st.push(k - 1); }
+        if (y + 1 < GH && !core[k + GW] && !outside[k + GW]) { outside[k + GW] = 1; st.push(k + GW); }
+        if (y > 0 && !core[k - GW] && !outside[k - GW]) { outside[k - GW] = 1; st.push(k - GW); }
       }
       for (let k = 0; k < NG; k++) if (!outside[k]) core[k] = 1;
       let loop = traceOuter(core, GW, GH);
@@ -1629,13 +1730,17 @@
   // Delik doldurma: hiçbir anahtar karede (iyi açıyla) görülmemiş yüzey parçaları mesh köşelerinden (voksel rengi)
   // splat alır; böylece fotogerçekçi görünümde siyah boşluk kalmaz. Dolgu splatları daha büyük ve kaba renklidir.
   function fillSplatHoles(sp, mesh, voxel) {
-    const c = sp.cell || voxel * 0.5, ic = 1 / c, occ = new Set(); // ±1 hücre: köşenin ~2 cm çevresinde splat yoksa doldur
-    for (let i = 0; i < sp.count; i++) occ.add(key3(Math.floor(sp.pos[i * 3] * ic), Math.floor(sp.pos[i * 3 + 1] * ic), Math.floor(sp.pos[i * 3 + 2] * ic)));
+    // ±1 hücre: köşenin ~2 cm çevresinde splat yoksa doldur. Hücre anahtarı 30 bitlik tam sayı (V8'de hızlı "Smi"
+    // anahtar; büyük kayan noktalı anahtarlara göre birkaç kat hızlı). 30 m × 7,7 m × 15 m'de bir sarar: o uzaklıkta
+    // iki hücrenin karışması yalnızca bir deliğin doldurulmamasına yol açar.
+    const c = sp.cell || voxel * 0.5, ic = 1 / c, occ = new Set();
+    const k30 = (x, y, z) => (x & 2047) * 524288 + (y & 511) * 1024 + (z & 1023);
+    for (let i = 0; i < sp.count; i++) occ.add(k30(Math.floor(sp.pos[i * 3] * ic), Math.floor(sp.pos[i * 3 + 1] * ic), Math.floor(sp.pos[i * 3 + 2] * ic)));
     const add = [];
     for (let v = 0; v < mesh.vcount; v++) {
       const x = Math.floor(mesh.pos[v * 3] * ic), y = Math.floor(mesh.pos[v * 3 + 1] * ic), z = Math.floor(mesh.pos[v * 3 + 2] * ic);
-      let hit = false;
-      for (let dz = -1; dz <= 1 && !hit; dz++) for (let dy = -1; dy <= 1 && !hit; dy++) for (let dx = -1; dx <= 1 && !hit; dx++) if (occ.has(key3(x + dx, y + dy, z + dz))) hit = true;
+      let hit = occ.has(k30(x, y, z)); // önce kendi hücresi
+      for (let dz = -1; dz <= 1 && !hit; dz++) for (let dy = -1; dy <= 1 && !hit; dy++) for (let dx = -1; dx <= 1 && !hit; dx++) if (occ.has(k30(x + dx, y + dy, z + dz))) hit = true;
       if (!hit) add.push(v);
     }
     const n = sp.count + add.length, pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Uint8Array(n * 3), rad = new Float32Array(n);
@@ -2311,7 +2416,7 @@
 
   return {
     mul4, perspective, lookAt, invertRigid, unprojectToView, transformPoint,
-    TSDFVolume, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
+    TSDFVolume, blockOwner, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
     writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, triangulate,
     projFromIntrinsics, nativeFrames, focusReport, RoomTracker,
     SplatBuilder, buildSplats, fillSplatHoles, splatsFromMesh, writeSplatPLY, parseSplatPLY, colmapModel, zipStore, crc32, encodePNG, sharpness,

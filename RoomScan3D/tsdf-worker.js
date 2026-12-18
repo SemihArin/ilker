@@ -4,6 +4,41 @@
 /* global ScanCore */
 importScripts("scan-core.js");
 let vol = null, tracker = null;
+// Paralel füzyon (kayıt içe aktarımı): bloklar işçilere paylaştırılır; bu işçi parça 0'ı tutar, diğerlerine
+// kareleri MessagePort ile iletir. Sanal oda modunda takip ayrı ve biraz daha kaba (≥4 cm) bir hacimde yürür.
+let tvol = null, shards = [], doneWait = null;
+// Paralel modda bu işçi vokselleri kendisi güncellemez: karenin blok planını (hangi blok hangi parçada +
+// kenar maskesi) bir kez çıkarır, parçalara dağıtır; bitişte blokları birleştirip mesh'i üretir.
+function fuse(f) {
+  if (!shards.length) return vol.integrate(f);
+  const pl = vol.planFrame(f, shards.length), g = Object.assign({}, f);
+  delete g.key; // anahtar kare (JPEG) yalnızca burada gerekir
+  let nb = 0;
+  shards.forEach((s, i) => { g.plan = { blocks: pl.lists[i], edge: pl.edge }; nb += pl.lists[i].length / 3; s.port.postMessage({ type: "frame", frame: g }); s.out++; });
+  vol.frames++; vol.addTrajectory(f.M);
+  return { blocks: nb };
+}
+async function drain(max) {
+  while (shards.some((s) => s.out > max)) await new Promise((res) => (doneWait = res));
+}
+function shardPort(port) {
+  // bu işçi bir parça: kareleri ana işçiden alır, bitişte bloklarını aktarır
+  let q = Promise.resolve();
+  port.onmessage = (e) => { q = q.then(() => {
+    const d = e.data;
+    if (d.type === "frame") { const t0 = performance.now(); vol.integrate(d.frame); port.postMessage({ type: "done", ms: performance.now() - t0 }); }
+    else if (d.type === "export") { const x = vol.exportBlocks(); port.postMessage({ type: "blocks", x }, [x.xyz.buffer, x.t.buffer, x.w.buffer, x.rgb.buffer]); }
+  }).catch((err) => port.postMessage({ type: "error", error: String(err && err.stack || err) })); };
+}
+async function gatherShards() {
+  for (const s of shards) {
+    await drain(0);
+    const x = await new Promise((res, rej) => { s.wantBlocks = res; s.fail = rej; s.port.postMessage({ type: "export" }); });
+    vol.importBlocks(x);
+    s.port.close();
+  }
+  shards = [];
+}
 const keys = []; // {depth, W, H, T, Tinv, P, M, CW, CH, sharp, blob | rgba}
 const canJPEG = typeof OffscreenCanvas !== "undefined" && typeof createImageBitmap !== "undefined";
 
@@ -56,8 +91,22 @@ async function handle(m) {
   try {
     if (m.type === "init") {
       vol = new ScanCore.TSDFVolume(m.opts);
+      if (m.port) { shardPort(m.port); return; } // yardımcı parça işçisi
+      shards = (m.ports || []).map((port) => {
+        const s = { port, out: 0 };
+        port.onmessage = (e) => {
+          const d = e.data;
+          if (d.type === "done") { s.out--; s.busy = (s.busy || 0) + d.ms; if (doneWait) { const r = doneWait; doneWait = null; r(); } }
+          else if (d.type === "blocks") s.wantBlocks(d.x);
+          else if (d.type === "error") { self.postMessage({ type: "error", error: "parça işçisi: " + d.error }); if (s.fail) s.fail(new Error(d.error)); }
+        };
+        return s;
+      });
       // Sanal oda modu: her kare önce o ana kadarki odaya hizalanır (ScanCore.RoomTracker)
-      tracker = m.opts && m.opts.track ? ScanCore.RoomTracker(vol) : null;
+      if (m.opts && m.opts.track) {
+        tvol = shards.length ? new ScanCore.TSDFVolume(Object.assign({}, m.opts, { shard: null, voxel: Math.max(m.opts.voxel || 0.03, 0.04) })) : vol;
+        tracker = ScanCore.RoomTracker(tvol);
+      } else tracker = null;
       self.postMessage({ type: "ready", jpeg: canJPEG });
     } else if (m.type === "resume") {
       if (tracker) tracker.resume();
@@ -68,12 +117,17 @@ async function handle(m) {
       if (tracker) {
         const res = tracker.process(f);
         // telefon yeniden bulununca bekletilen kareler bulunan konumla işlenir
-        if (res.replay) for (const h of res.replay) { const hf = Object.assign({}, h.frame, { M: h.M, Minv: null }); vol.integrate(hf); if (hf.key) await storeKey(hf); }
+        if (res.replay) for (const h of res.replay) {
+          const hf = Object.assign({}, h.frame, { M: h.M, Minv: null });
+          if (tvol !== vol) tvol.integrate(hf);
+          fuse(hf); if (hf.key) await storeKey(hf);
+        }
         track = { state: res.state, integrate: res.integrate, event: res.event, jump: res.jump || null, replayed: res.replay ? res.replay.length : 0, M: res.M, raw: f.M, stats: Object.assign({}, tracker.stats), lost: tracker.lostFrames };
         if (res.integrate) { f.M = res.M; f.Minv = null; }
-        if (res.integrate) r = vol.integrate(f);
-      } else r = vol.integrate(f);
-      self.postMessage({ type: "integrated", ms: performance.now() - t0, blocks: vol.blockCount, mem: vol.memoryMB, frames: vol.frames, touched: r.blocks, keys: keys.length + (f.key && (!track || track.integrate) ? 1 : 0), track });
+        if (res.integrate) { if (tvol !== vol) tvol.integrate(f); r = fuse(f); }
+      } else r = fuse(f);
+      if (shards.length) await drain(6); // parçalar geride kalırsa bekle (kuyruk belleği şişmesin)
+      self.postMessage({ type: "integrated", ms: performance.now() - t0, shardBusy: shards.map((x) => Math.round(x.busy || 0)), blocks: vol.blockCount, mem: vol.memoryMB, frames: vol.frames, touched: r.blocks, keys: keys.length + (f.key && (!track || track.integrate) ? 1 : 0), track });
       if (f.key && (!track || track.integrate)) await storeKey(f);
     } else if (m.type === "preview") {
       const t0 = performance.now();
@@ -83,6 +137,8 @@ async function handle(m) {
         [mesh.pos.buffer, mesh.nor.buffer, mesh.col.buffer, mesh.idx.buffer]);
     } else if (m.type === "finish") {
       const t0 = performance.now();
+      if (shards.length) await gatherShards();
+      if (tvol && tvol !== vol) tvol = null;
       const mesh = vol.extractMesh({ minWeight: m.minWeight });
       const room = ScanCore.analyzeMesh(mesh, { trajectory: vol.trajectory, voxel: vol.voxel });
       if (room.grid) { delete room.grid.core; delete room.grid.shell; }

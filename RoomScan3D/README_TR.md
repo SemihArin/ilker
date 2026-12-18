@@ -154,6 +154,32 @@ modelin içinde ayrıca takip edilir: her kare, ARCore'un konumuyla modele işle
 düzeltilebilir (yavaş kayma satırı bu yüzden yalnızca kısmen iyileşiyor). Telefonun yeniden bulunması için
 haritalanmış duvarların görünmesi gerekir. Gerçek bir telefonda henüz denenmedi.
 
+## Optimizasyonlar (v9)
+
+Ölçümler `tools/bench.js` ile (sentetik iki odalı kayıt, 240 kare, 160×120 derinlik, 3 cm voksel; bu
+geliştirme makinesinde; telefon birkaç kat yavaştır, oranlar benzerdir):
+
+| Adım | v8 | v9 | Nasıl |
+|---|---|---|---|
+| Kare başına füzyon | 6,8 ms | 5,9 ms | izdüşüm satır boyunca adım adım (voksel başına 1 bölme), blok aramalarında önbellek |
+| Canlı önizleme (10 karede bir) | 108 ms | 62 ms | hızlı mesh çıkarımı |
+| Bitişte mesh çıkarımı | 565 ms | 295 ms | typed array tamponlar, blok başına köşe tablosu (sayısal Map anahtarları yerine), renk yalnızca yüzey geçen hücrede okunur |
+| Splat delik doldurma | 184 ms | ~135 ms | 30 bitlik tam sayı hücre anahtarı |
+| Kayıt içe aktarma (füzyon) | tek işçi | paralel işçiler | aşağıda |
+
+**Paralel füzyon (kayıt içe aktarma):** ana işçi her kare için hangi bloğun hangi işçide güncelleneceğini ve kenar
+maskesini bir kez çıkarır (`planFrame`), yardımcı işçiler (telefonda en çok 4) yalnızca kendi bloklarının vokselini
+günceller; bitişte bloklar sıfır kopyayla birleştirilir. Bloklar birbirinden bağımsız olduğundan sonuç tek işçiyle
+**voksel voksel aynıdır** (`test/parallel.test.js`). Kare başına süre (3 yardımcı): 5,7 ms → plan 1,0 ms + yardımcı
+başına 1,6 ms. Sanal oda modunda takip ayrı bir 4 cm hacimde ana işçide yürür. Ayrıca içe aktarmada iki darboğaz
+giderildi: işçi kuyruğu 5 ms'lik zamanlayıcıyla yoklanıyordu (artık iş bitince uyanır), anahtar kare JPEG'leri sırayla
+okunuyordu (artık önden, aynı anda). 4 çekirdekli test makinesinin tarayıcısında kare besleme 1,19 sn → 0,78 sn.
+
+**Android:** ekrandaki kalıcı nokta bulutu (250 bine kadar nokta) her karede baştan GPU'ya gönderiliyordu (4 MB'a
+kadar); artık GPU tamponunda (VBO) duruyor ve yalnızca değişen aralık yükleniyor. Nokta hücre tablosu kutulamasız
+(`LongIntMap`, çöp üretmez), derinlik/güven/yoğun derinlik görüntüleri satır başına toplu kopyalanıyor, anahtar kare
+NV21 dönüşümü satır başına toplu kopya (çoğu cihazdaki V,U sıralı düzlem doğrulanarak).
+
 ## Gereksinimler (tarayıcı sürümü)
 
 - **ARCore Depth API destekli** Android telefon ([liste](https://developers.google.com/ar/devices)).
@@ -226,8 +252,8 @@ node server.js        # → https://TELEFON_IP:8080
 - `tsdf-worker.js`: sanal oda takibi (`RoomTracker`), TSDF füzyonu, mesh çıkarımı, anahtar kareler ve splat üretimi (Web Worker)
 - `scan-core.js`: TSDF, Surface Nets, oda analizi, temiz model, splatlar, PLY/OBJ/SVG/DXF/3DGS/COLMAP/ZIP (tarayıcı, Worker ve Node'da ortak)
 - `server.js`: bağımlılıksız sunucu (`/api/scan`, `/api/scans`, `/api/capture`, isteğe bağlı HTTPS)
-- `test/`: sentetik sahne, çekirdek, splat, tarayıcı, yerel kayıt (`native.test.js`) ve yerel uygulama arayüzü (`native-browser.test.js`), sanal oda takibi (`tracker.test.js`) ve canlı pencere (`room-browser.test.js`) testleri
-- `tools/`: gerçek veri (TUM RGB-D) dönüştürücü, mesh doğrulaması (`tum_eval.js`), splat yeni görüş testi (`tum_splat.js`)
+- `test/`: sentetik sahne, çekirdek, splat, tarayıcı, yerel kayıt (`native.test.js`) ve yerel uygulama arayüzü (`native-browser.test.js`), sanal oda takibi (`tracker.test.js`), paralel füzyon (`parallel.test.js`) ve canlı pencere (`room-browser.test.js`) testleri
+- `tools/`: performans ölçümü (`bench.js`), gerçek veri (TUM RGB-D) dönüştürücü, mesh doğrulaması (`tum_eval.js`), splat yeni görüş testi (`tum_splat.js`)
 
 ## Kaynaklar
 
