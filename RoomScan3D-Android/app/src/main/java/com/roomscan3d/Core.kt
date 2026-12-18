@@ -1,0 +1,196 @@
+package com.roomscan3d
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/*
+ * Android'e bağımlı olmayan çekirdek (JVM birim testleriyle sınanır).
+ */
+
+/**
+ * Odak → mesafe modeli.
+ * Camera2 LENS_FOCUS_DISTANCE diyoptri (1/m) cinsindendir; kalibrasyon "CALIBRATED" değilse ölçek bilinmez.
+ * Bu yüzden telefonun kendi ARCore derinliğiyle (görüntü merkezi) çevrimiçi kalibre edilir:
+ *   1/d = a·D + b   (D: odak diyoptrisi, d: merkezdeki ölçülmüş mesafe)
+ * Yalnızca odak sabitlenmiş (AF odaklandı, mercek duruyor) karelerden örnek alınır.
+ * Sağlam kestirim: Theil–Sen eğimi (aykırı değerlere dayanıklı) + ortanca kesişim.
+ */
+class FocusModel(private val maxSamples: Int = 400) {
+    private val xs = ArrayList<Float>()
+    private val ys = ArrayList<Float>()
+    var a = Float.NaN; private set
+    var b = Float.NaN; private set
+    var medRelErr = Float.NaN; private set
+
+    val samples get() = xs.size
+
+    fun add(diopters: Float, centerDepthM: Float) {
+        if (!(diopters > 0.05f && diopters < 20f) || !(centerDepthM > 0.2f && centerDepthM < 6f)) return
+        if (xs.size >= maxSamples) { xs.removeAt(0); ys.removeAt(0) }
+        xs.add(diopters); ys.add(1f / centerDepthM)
+    }
+
+    /** En az 12 örnek ve yeterli diyoptri yayılımı varsa modeli kurar. */
+    fun fit(): Boolean {
+        val n = xs.size
+        if (n < 12) return false
+        val sx = xs.sorted()
+        if (sx[(n * 0.9).toInt()] - sx[(n * 0.1).toInt()] < 0.15f) return false // hep aynı mesafe: eğim belirsiz
+        val slopes = ArrayList<Float>()
+        val step = max(1, n / 60)
+        var i = 0
+        while (i < n) {
+            var j = i + 1
+            while (j < n) {
+                val dx = xs[j] - xs[i]
+                if (abs(dx) > 0.05f) slopes.add((ys[j] - ys[i]) / dx)
+                j += step
+            }
+            i += step
+        }
+        if (slopes.size < 10) return false
+        slopes.sort()
+        val aa = slopes[slopes.size / 2]
+        val ints = FloatArray(n) { ys[it] - aa * xs[it] }; ints.sort()
+        val bb = ints[n / 2]
+        val errs = FloatArray(n) {
+            val pred = 1f / (aa * xs[it] + bb); val d = 1f / ys[it]
+            if (pred > 0) abs(pred - d) / d else 1f
+        }
+        errs.sort()
+        a = aa; b = bb; medRelErr = errs[n / 2]
+        return true
+    }
+
+    /** Odak diyoptrisinden metre; model yoksa ya da geçersizse NaN. */
+    fun distance(diopters: Float): Float {
+        if (a.isNaN()) return Float.NaN
+        val inv = a * diopters + b
+        return if (inv > 0.05f) 1f / inv else Float.NaN
+    }
+}
+
+/** Kayıt biçimi: frames.bin — her kare sabit 128 baytlık başlık + derinlik + güven + renk. */
+object RecordFormat {
+    const val HEADER = 128
+    const val MAGIC = 0x52533346 // "RS3F"
+
+    class Frame(
+        val t: Double, val pose: FloatArray, // kamera→dünya, sütun öncelikli (OpenGL kamera, görüntü okuma yönüne göre)
+        val W: Int, val H: Int, val fx: Float, val fy: Float, val cx: Float, val cy: Float, // derinlik pikselinde
+        val CW: Int, val CH: Int,
+        val focusD: Float, val lensState: Int, val afState: Int, val centerDepth: Float,
+        val depthMm: ShortArray, val conf: ByteArray, val rgb: ByteArray,
+    )
+
+    fun size(f: Frame) = HEADER + f.W * f.H * 2 + f.W * f.H + f.CW * f.CH * 3
+
+    fun encode(f: Frame): ByteArray {
+        val bb = ByteBuffer.allocate(size(f)).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(MAGIC); bb.putInt(HEADER); bb.putDouble(f.t)
+        for (k in 0 until 16) bb.putFloat(f.pose[k])
+        bb.putInt(f.W); bb.putInt(f.H); bb.putFloat(f.fx); bb.putFloat(f.fy); bb.putFloat(f.cx); bb.putFloat(f.cy)
+        bb.putInt(f.CW); bb.putInt(f.CH)
+        bb.putFloat(f.focusD); bb.putInt(f.lensState); bb.putInt(f.afState); bb.putFloat(f.centerDepth)
+        bb.position(HEADER)
+        for (v in f.depthMm) bb.putShort(v)
+        bb.put(f.conf); bb.put(f.rgb)
+        return bb.array()
+    }
+}
+
+object ImageOps {
+    /** YUV_420_888 düzlemlerinden NV21 (JPEG kodlayıcı için). Satır ve piksel adımları ne olursa olsun çalışır. */
+    fun toNV21(
+        w: Int, h: Int,
+        y: ByteBuffer, yRow: Int, yPix: Int,
+        u: ByteBuffer, v: ByteBuffer, uvRow: Int, uvPix: Int,
+    ): ByteArray {
+        val out = ByteArray(w * h * 3 / 2)
+        var o = 0
+        if (yPix == 1 && yRow == w) { y.position(0); y.get(out, 0, w * h); o = w * h }
+        else for (r in 0 until h) for (c in 0 until w) out[o++] = y.get(r * yRow + c * yPix)
+        for (r in 0 until h / 2) for (c in 0 until w / 2) {
+            val i = r * uvRow + c * uvPix
+            out[o++] = v.get(i); out[o++] = u.get(i)
+        }
+        return out
+    }
+
+    /** Gri ton Laplace varyansı (keskinlik), Y düzleminden 2 piksel adımla. */
+    fun sharpness(y: ByteBuffer, w: Int, h: Int, row: Int, pix: Int): Float {
+        var s = 0.0; var s2 = 0.0; var n = 0
+        fun L(r: Int, c: Int) = (y.get(r * row + c * pix).toInt() and 255).toDouble()
+        var r = 2
+        while (r < h - 2) {
+            var c = 2
+            while (c < w - 2) {
+                val l = 4 * L(r, c) - L(r, c - 2) - L(r, c + 2) - L(r - 2, c) - L(r + 2, c)
+                s += l; s2 += l * l; n++
+                c += 4
+            }
+            r += 4
+        }
+        if (n == 0) return 0f
+        val m = s / n
+        return (s2 / n - m * m).toFloat()
+    }
+
+    /** Merkez penceresindeki geçerli derinliklerin ortancası (metre); yoksa NaN. */
+    fun centerDepth(depthMm: ShortArray, conf: ByteArray, W: Int, H: Int, frac: Float = 0.1f, minConf: Int = 100): Float {
+        val hw = max(1, (W * frac).toInt()); val hh = max(1, (H * frac).toInt())
+        val vals = ArrayList<Int>()
+        for (r in H / 2 - hh until H / 2 + hh) for (c in W / 2 - hw until W / 2 + hw) {
+            val i = r * W + c
+            val d = depthMm[i].toInt() and 0xffff
+            if (d > 0 && (conf[i].toInt() and 255) >= minConf) vals.add(d)
+        }
+        if (vals.size < max(4, hw * hh)) return Float.NaN // pencerenin en az çeyreği dolu olmalı
+        vals.sort()
+        return vals[vals.size / 2] / 1000f
+    }
+}
+
+/** Anahtar kare seçimi: yavaş hareket, yeni bakış açısı. */
+class KeyframePolicy(
+    val minMove: Float = 0.20f, val minAngleCos: Float = 0.966f /* 15° */,
+    val minIntervalS: Double = 0.4, val maxKeys: Int = 400,
+) {
+    private val ps = ArrayList<FloatArray>()
+    private val fs = ArrayList<FloatArray>()
+    private var lastT = -1e9
+    val count get() = ps.size
+
+    /** pose: kamera→dünya (sütun öncelikli); ileri yön = −z sütunu. */
+    fun isNovel(t: Double, pose: FloatArray): Boolean {
+        if (ps.size >= maxKeys || t - lastT < minIntervalS) return false
+        val p = floatArrayOf(pose[12], pose[13], pose[14])
+        val f = floatArrayOf(-pose[8], -pose[9], -pose[10])
+        for (k in ps.indices) {
+            val q = ps[k]; val g = fs[k]
+            val dist = sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2]))
+            val cos = f[0] * g[0] + f[1] * g[1] + f[2] * g[2]
+            if (dist <= minMove && cos >= minAngleCos) return false
+        }
+        return true
+    }
+
+    fun accept(t: Double, pose: FloatArray) {
+        ps.add(floatArrayOf(pose[12], pose[13], pose[14])); fs.add(floatArrayOf(-pose[8], -pose[9], -pose[10])); lastT = t
+    }
+}
+
+/** İki poz arası açısal hız (rad/s) ve doğrusal hız (m/s). */
+fun motion(a: FloatArray, b: FloatArray, dt: Double): Pair<Float, Float> {
+    if (dt <= 0) return 0f to 0f
+    // R_a^T R_b izi → açı
+    var tr = 0f
+    for (i in 0 until 3) for (k in 0 until 3) tr += a[i * 4 + k] * b[i * 4 + k]
+    val ang = kotlin.math.acos(min(1f, max(-1f, (tr - 1f) / 2f)))
+    val dx = b[12] - a[12]; val dy = b[13] - a[13]; val dz = b[14] - a[14]
+    return (ang / dt).toFloat() to (sqrt(dx * dx + dy * dy + dz * dz) / dt).toFloat()
+}

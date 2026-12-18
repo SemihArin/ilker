@@ -1,0 +1,89 @@
+// Yerel uygulama modu (WebView + RoomScanNative köprüsü) tarayıcıda: sahte köprü, sentetik yerel kayıt.
+// Kaydı okuma → güven ağırlıklı füzyon (işçi blob'dan) → oda → ayrı projeksiyonlu splat → odak raporu → dışa aktarım (köprüye).
+const assert = require("assert");
+const path = require("path");
+const fs = require("fs");
+const { chromium } = require("playwright");
+const C = require("../scan-core.js");
+const { makeNativeRecording } = require("./native-rec.js");
+
+(async () => {
+  const rec = makeNativeRecording();
+  const files = new Map();
+  const id = "tarama_test";
+  const keys = rec.keys.map((k, i) => {
+    const file = `keys/k${String(i + 1).padStart(5, "0")}.png`;
+    files.set(file, Buffer.from(C.encodePNG(k.color, rec.KW, rec.KH)));
+    return { frame: k.frame, file, W: rec.KW, H: rec.KH, fx: rec.kfx, fy: rec.kfy, cx: rec.kcx, cy: rec.kcy, sharp: 100 };
+  });
+  files.set("frames.bin", Buffer.from(rec.bin));
+  files.set("keys.json", Buffer.from(JSON.stringify(keys)));
+  const meta = { format: "roomscan3d-native", version: 1, device: { manufacturer: "Xiaomi", model: "Test" }, cameraConfig: { cpu: "480x270", depthSensor: false }, frames: rec.poses.length, keys: keys.length };
+  files.set("meta.json", Buffer.from(JSON.stringify(meta)));
+
+  process.env.PORT = "8766";
+  const server = require(path.join(__dirname, "..", "server.js"));
+  await new Promise((r) => (server.listening ? r() : server.once("listening", r)));
+  const browser = await chromium.launch({ args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+  const page = await browser.newPage({ viewport: { width: 420, height: 900 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+  await page.route("**/scans/" + id + "/**", (route) => {
+    const f = decodeURIComponent(new URL(route.request().url()).pathname.split("/scans/" + id + "/")[1]);
+    const b = files.get(f); if (!b) return route.fulfill({ status: 404, body: "" });
+    route.fulfill({ status: 200, body: b, contentType: f.endsWith(".json") ? "application/json" : f.endsWith(".png") ? "image/png" : "application/octet-stream" });
+  });
+  await page.addInitScript(({ id, meta }) => {
+    const saved = (window.__saved = []); let cur = null;
+    window.RoomScanNative = {
+      version: () => "test",
+      startScan: () => setTimeout(() => window.onNativeScan(id), 10),
+      listScans: () => JSON.stringify([Object.assign({ id, size: 1 << 20 }, meta)]),
+      deleteScan: () => true,
+      capabilities: () => JSON.stringify({ device: "Xiaomi Test", cameras: [{ id: "0", facing: "arka", focalMm: 5.4, hfovDeg: 74, focusCalibration: "yaklaşık", minFocusDiopter: 10, depthOutput: false, logicalMulti: false }, { id: "2", facing: "arka", focalMm: 1.7, hfovDeg: 118, focusCalibration: "kalibresiz", minFocusDiopter: 0 }], concurrent: [], arcoreAvailability: "SUPPORTED_INSTALLED", arcore: { ok: true, rawDepth: true, configs: [{ cameraId: "0", cpu: "1920x1080", facing: "arka", depthSensor: false }] } }),
+      saveBegin: (name, mime) => { cur = { name, mime, b64: [] }; return 1; },
+      saveChunk: (i, b64) => { cur.b64.push(b64); return true; },
+      saveEnd: () => { saved.push({ name: cur.name, mime: cur.mime, head: atob(cur.b64[0] || "").slice(0, 8), n: cur.b64.length }); return "İndirilenler/RoomScan3D/" + cur.name; },
+    };
+  }, { id, meta });
+  await page.goto("http://localhost:8766/");
+  await page.waitForSelector("#startNative:not(.hidden)");
+  assert(await page.$eval("#startAR", (e) => e.classList.contains("hidden")), "WebXR düğmesi gizli olmalı");
+  await page.click("#showCaps");
+  const caps = await page.textContent("#caps");
+  assert(caps.includes("118°") && caps.includes("ARCore: çalışıyor"), "yetenek paneli: " + caps);
+  assert((await page.textContent("#scanList")).includes("test"), "kayıt listesi");
+  await page.click("#startNative");
+  await page.waitForSelector("#result:not(.hidden)", { timeout: 300000 });
+  await page.waitForFunction(() => current && current.splats, null, { timeout: 300000, polling: 500 }); // eslint-disable-line no-undef
+  const dims = await page.$$eval("#dims .metric", (els) => Object.fromEntries(els.map((e) => [e.querySelector("small").textContent, e.querySelector("b").textContent])));
+  const notes = await page.textContent("#dimsNote");
+  console.log("Ölçüler:", dims);
+  const totKey = Object.keys(dims).find((k) => k.startsWith("Toplam taban alanı"));
+  assert(totKey && totKey.includes("2 oda"), "iki oda");
+  const num = (s) => parseFloat(s.replace(/\./g, "").replace(",", "."));
+  assert(Math.abs(num(dims[totKey]) - 27.48) < 0.8, "toplam alan " + dims[totKey]);
+  const fm = notes.match(/Odak ile mesafe[^.]*\([^)]*\): ortanca sapma %([\d.]+)/);
+  console.log("Odak notu:", fm && fm[0]);
+  assert(fm && +fm[1] < 5, "odak raporu notu");
+  assert(notes.includes("Yerel tarama: Xiaomi Test"), "yerel tarama notu");
+  const sp = await page.evaluate(() => ({ n: current.splats.count, keys: current.keys.length, view: current.view, Pc: !!current.keys[0].Pc })); // eslint-disable-line no-undef
+  console.log("Splat:", sp);
+  assert(sp.n > 100000 && sp.keys === keys.length && sp.view === "foto" && sp.Pc, "splatlar");
+  assert(await page.$eval("#saveServer", (e) => e.classList.contains("hidden")), "sunucuya kaydet gizli");
+  await page.screenshot({ path: path.join(__dirname, "..", "test-output", "native-foto.png") });
+  await page.click("#dlColmap");
+  await page.waitForFunction(() => window.__saved.length >= 1, null, { timeout: 60000 });
+  await page.click("#dlSplat");
+  await page.waitForFunction(() => window.__saved.length >= 2, null, { timeout: 60000 });
+  const saved = await page.evaluate(() => window.__saved);
+  console.log("Köprüye kaydedilen:", saved.map((s) => [s.name, s.n + " parça", JSON.stringify(s.head)]));
+  assert(saved[0].name.endsWith("_colmap.zip") && saved[0].head.startsWith("PK"), "COLMAP ZIP köprüye");
+  assert(saved[1].name.endsWith("_splat.ply") && saved[1].head.startsWith("ply"), "splat PLY köprüye");
+  const cam = await page.evaluate(() => C.colmapModel(current.keys, current.splats)["sparse/0/cameras.txt"].split("\n")[2]); // eslint-disable-line no-undef
+  assert(cam.includes("PINHOLE 480 270 384.0000 384.0000 240.0000 135.0000"), "COLMAP renk kamerası: " + cam);
+  assert.deepStrictEqual(errors, [], "konsol hataları:\n" + errors.join("\n"));
+  await browser.close(); server.close();
+  console.log("YEREL UYGULAMA (WebView) TESTİ GEÇTİ");
+})().catch((e) => { console.error(e); process.exit(1); });

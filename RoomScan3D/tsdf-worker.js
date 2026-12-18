@@ -31,7 +31,7 @@ async function buildSplats() {
   const b = ScanCore.SplatBuilder(vol, {});
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i], color = await decodeKey(k);
-    b.add({ depth: k.depth, W: k.W, H: k.H, T: k.T, P: k.P, M: k.M, color, CW: k.CW, CH: k.CH, colorFlip: true, sharpness: Math.min(1.5, k.sharp / med) ** 2 });
+    b.add({ depth: k.depth, conf: k.conf, W: k.W, H: k.H, T: k.T, P: k.P, Pc: k.Pc, M: k.M, color, CW: k.CW, CH: k.CH, colorFlip: true, sharpness: Math.min(1.5, k.sharp / med) ** 2 });
     if (i % 5 === 4) self.postMessage({ type: "splatProgress", i: i + 1, n: keys.length });
   }
   let sp = b.result();
@@ -39,7 +39,7 @@ async function buildSplats() {
   meshCopy = null;
   // Ana iş parçacığına: splatlar + COLMAP dışa aktarımı için anahtar kare görüntüleri ve pozları
   const out = [];
-  for (const k of keys) out.push({ P: k.P, M: k.M, CW: k.CW, CH: k.CH, blob: k.blob || null, rgba: k.blob ? null : k.rgba });
+  for (const k of keys) out.push({ P: k.P, Pc: k.Pc, M: k.M, CW: k.CW, CH: k.CH, blob: k.blob || null, rgba: k.blob ? null : k.rgba });
   self.postMessage({ type: "splats", splats: sp, keys: out, ms: performance.now() - t0 }, [sp.pos.buffer, sp.nor.buffer, sp.col.buffer].concat(sp.rad ? [sp.rad.buffer] : []));
 }
 
@@ -55,9 +55,9 @@ async function handle(m) {
       const f = m.frame, r = vol.integrate(f);
       self.postMessage({ type: "integrated", ms: performance.now() - t0, blocks: vol.blockCount, mem: vol.memoryMB, frames: vol.frames, touched: r.blocks, keys: keys.length + (f.key ? 1 : 0) });
       if (f.key) {
-        const kq = f.key, k = { depth: f.depth, W: f.W, H: f.H, T: f.T, Tinv: f.Tinv, P: f.P, M: f.M, CW: kq.CW, CH: kq.CH };
-        k.sharp = ScanCore.sharpness(kq.rgba, kq.CW, kq.CH);
-        await encodeKey(k, kq.rgba);
+        const kq = f.key, k = { depth: f.depth, conf: f.conf || null, W: f.W, H: f.H, T: f.T, Tinv: f.Tinv, P: f.P, M: f.M, CW: kq.CW, CH: kq.CH, Pc: kq.Pc || null };
+        if (kq.blob) { k.blob = kq.blob; k.sharp = kq.sharp || 1; } // yerel uygulama: tam çözünürlüklü JPEG ve keskinlik hazır gelir
+        else { k.sharp = ScanCore.sharpness(kq.rgba, kq.CW, kq.CH); await encodeKey(k, kq.rgba); }
         keys.push(k);
       }
     } else if (m.type === "preview") {

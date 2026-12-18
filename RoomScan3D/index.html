@@ -60,9 +60,11 @@ table.walls td:last-child{color:var(--muted)}
 <section id="home">
   <div class="panel">
     <div class="head">Cihaz uyumluluğu</div>
-    <div class="body"><ul class="checks" id="checks"></ul></div>
+    <div class="body"><ul class="checks" id="checks"></ul><div id="caps" class="small hidden"></div></div>
     <div class="controls">
       <button class="btn primary" id="startAR" disabled>AR ile odayı tara</button>
+      <button class="btn primary hidden" id="startNative">Odayı tara (ARCore)</button>
+      <button class="btn hidden" id="showCaps">Telefonun yetenekleri</button>
       <button class="btn" id="openPhoto">Fotoğraf modu</button>
       <label class="btn" for="plyFile">PLY dosyası aç</label><input type="file" id="plyFile" accept=".ply" class="hidden">
     </div>
@@ -419,7 +421,90 @@ function makeGL(gl) {
 /* =====================================================================
    Uyumluluk kontrolü
    ===================================================================== */
+/* =====================================================================
+   YEREL UYGULAMA (Android APK) — WebView içinde çalışırken
+   Tarama yerel ARCore etkinliğinde yapılır (ham derinlik + güven, odak, tam çözünürlüklü fotoğraflar);
+   kayıt buradan okunur ve aynı çekirdekle işlenir.
+   ===================================================================== */
+const NATIVE = typeof window.RoomScanNative !== "undefined" ? window.RoomScanNative : null;
+async function makeWorker() {
+  if (!NATIVE) return new Worker("tsdf-worker.js");
+  // WebView: işçiyi tek parça (blob) olarak kur; importScripts'in varlık yükleyicisine bağımlılığı kalmasın
+  const [core, wk] = await Promise.all([fetch("scan-core.js").then((r) => r.text()), fetch("tsdf-worker.js").then((r) => r.text())]);
+  return new Worker(URL.createObjectURL(new Blob([core, "\n", wk.replace(/importScripts\([^)]*\);?/, "")], { type: "text/javascript" })));
+}
+function busy(t) { const b = $("#busy"); if (t) { b.textContent = t; b.classList.remove("hidden"); } else b.classList.add("hidden"); }
+async function importNative(id) {
+  const base = "/scans/" + encodeURIComponent(id) + "/";
+  busy("Kayıt okunuyor…");
+  try {
+    const meta = await (await fetch(base + "meta.json")).json();
+    const keys = await (await fetch(base + "keys.json")).json();
+    const bin = new Uint8Array(await (await fetch(base + "frames.bin")).arrayBuffer());
+    const worker = await makeWorker();
+    worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range } });
+    Object.assign(AR, { worker, measures: [], depthType: "ARCore ham derinlik + güven (yerel)", stats: {}, session: null, native: { id, meta }, pending: 0 });
+    worker.onmessage = onWorkerMessage;
+    const keyByFrame = new Map(keys.map((k) => [k.frame, k]));
+    const samples = [];
+    let n = 0;
+    for (const r of C.nativeFrames(bin)) {
+      samples.push({ focusD: r.focusD, lensState: r.lensState, afState: r.afState, centerDepth: r.centerDepth });
+      const f = r.frame, k = keyByFrame.get(r.index);
+      if (k) {
+        const blob = await (await fetch(base + k.file)).blob();
+        f.key = { blob, CW: k.W, CH: k.H, Pc: C.projFromIntrinsics(k.W, k.H, k.fx, k.fy, k.cx, k.cy), sharp: k.sharp };
+      }
+      AR.pending = (AR.pending || 0) + 1;
+      worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.color.buffer, f.conf.buffer]);
+      while (AR.pending > 6) await new Promise((res) => setTimeout(res, 5)); // işçi kuyruğu belleği şişirmesin
+      if (++n % 15 === 0) { busy(`Derinlik birleştiriliyor: ${n} / ${meta.frames} kare`); await new Promise((res) => setTimeout(res, 0)); }
+    }
+    AR.native.focus = C.focusReport(samples);
+    AR.stats.frames = n;
+    busy("Mesh ve oda ölçüleri hesaplanıyor…");
+    worker.postMessage({ type: "finish" });
+  } catch (e) { busy(null); alert("Kayıt işlenemedi: " + e.message); }
+}
+window.onNativeScan = (id) => { show("#home"); importNative(id); loadScanList(); };
+window.onNativeScanError = (msg) => alert(msg);
+window.onNativeBack = () => { if (!$("#home").classList.contains("hidden")) return false; show("#home"); return true; };
+function nativeSave(name, data, type) {
+  const u8 = typeof data === "string" ? new TextEncoder().encode(data) : data instanceof Uint8Array ? data : new Uint8Array(data);
+  const id = NATIVE.saveBegin(name, type || "application/octet-stream");
+  if (id < 0) { alert("Dosya kaydedilemedi."); return; }
+  const CH = 3 * 262144;
+  for (let o = 0; o < u8.length; o += CH) {
+    const part = u8.subarray(o, Math.min(u8.length, o + CH));
+    let bin = ""; for (let i = 0; i < part.length; i += 8192) bin += String.fromCharCode.apply(null, part.subarray(i, i + 8192));
+    NATIVE.saveChunk(id, btoa(bin));
+  }
+  const where = NATIVE.saveEnd(id);
+  log("Kaydedildi: " + where);
+}
+function showCaps() {
+  const el = $("#caps"); el.classList.toggle("hidden"); if (el.classList.contains("hidden")) return;
+  let c; try { c = JSON.parse(NATIVE.capabilities()); } catch (e) { el.textContent = "Okunamadı: " + e.message; return; }
+  const back = c.cameras.filter((k) => k.facing === "arka");
+  const lens = back.map((k) => `<li>Kamera ${esc(k.id)}: ${k.focalMm ? fmt1(k.focalMm) + " mm" : "?"}${k.hfovDeg ? ", yatay görüş " + Math.round(k.hfovDeg) + "°" : ""}, odak ${esc(k.focusCalibration)}${k.minFocusDiopter ? " (en yakın " + fmtM(1 / k.minFocusDiopter) + ")" : " (sabit odak)"}${k.depthOutput ? ", <b>derinlik çıkışı</b>" : ""}${k.logicalMulti ? ", çoklu kamera (" + esc((k.physicalIds || []).join("+")) + ")" : ""}</li>`).join("");
+  const ac = c.arcore || {};
+  const cfgs = (ac.configs || []).filter((k) => k.facing === "arka");
+  const tof = cfgs.some((k) => k.depthSensor);
+  el.innerHTML = `<b>${esc(c.device)}</b><ul>${lens}</ul>` +
+    `<div>Eşzamanlı açılabilen kamera grupları: ${c.concurrent.length ? esc(JSON.stringify(c.concurrent)) : "yok"}.</div>` +
+    `<div>ARCore: ${ac.ok ? "çalışıyor" : "açılamadı (" + esc(ac.error || c.arcoreAvailability) + ")"}${ac.ok ? `, ham derinlik ${ac.rawDepth ? "var" : "yok"}, ToF derinlik sensörü ${tof ? "<b>var</b>" : "yok"}` : ""}.</div>` +
+    (cfgs.length ? `<div>ARCore kamera yapılandırmaları (kamera ${esc(cfgs[0].cameraId)}): ${cfgs.map((k) => esc(k.cpu) + (k.depthSensor ? " +ToF" : "")).join(", ")}</div>` : "") +
+    `<div>ARCore yalnızca bir kamerayı (genelde ana kamerayı) kullanır; diğer lensler tarama sırasında açılamaz.</div>`;
+}
+
 async function checkSupport() {
+  if (NATIVE) {
+    $("#startAR").classList.add("hidden"); $("#openPhoto").classList.add("hidden");
+    $("#startNative").classList.remove("hidden"); $("#showCaps").classList.remove("hidden");
+    $("#checks").innerHTML = `<li><b class="y">✓</b>Yerel uygulama (ARCore doğrudan): ham derinlik + güven görüntüsü, otomatik odak, odak mesafesi, tam çözünürlüklü fotoğraflar</li>`;
+    setStatus("Yerel ARCore");
+    return;
+  }
   const rows = [];
   const add = (ok, text) => rows.push(`<li><b class="${ok === true ? "y" : ok === false ? "n" : "w"}">${ok === true ? "✓" : ok === false ? "✗" : "!"}</b>${text}</li>`);
   add(isSecureContext, isSecureContext ? "Güvenli bağlam (localhost / HTTPS)" : "Güvenli bağlam yok. Bu telefonda <code>http://localhost:8080</code> ile aç ya da HTTPS kullan");
@@ -500,7 +585,7 @@ async function startAR() {
 
 function onWorkerMessage(e) {
   const m = e.data;
-  if (m.type === "integrated") { AR.busy = false; AR.stats = m; }
+  if (m.type === "integrated") { AR.busy = false; AR.stats = m; if (AR.pending) AR.pending--; }
   else if (m.type === "preview") {
     AR.previewBusy = false;
     if (AR.live && AR.session && m.mesh) AR.live.set(m.mesh);
@@ -715,7 +800,8 @@ function onMesh(m) {
   if (!m.keys) { AR.worker.terminate(); AR.worker = null; }
   const mesh = m.mesh;
   if (!mesh.vcount) { alert("Yüzey çıkarılamadı. Daha uzun ve yavaş tara."); return; }
-  openResult(mesh, m.room, { title: "Yeni tarama", measures: AR.measures, source: "ar", voxel: m.voxel, trajectory: m.trajectory, depthType: AR.depthType, ms: m.ms });
+  openResult(mesh, m.room, { title: AR.native ? AR.native.id : "Yeni tarama", measures: AR.measures, source: "ar", voxel: m.voxel, trajectory: m.trajectory, depthType: AR.depthType, ms: m.ms, native: AR.native || null });
+  if (AR.native) AR.native = null;
   if (m.keys) { current.splatPending = true; $("#viewerInfo").textContent = `Fotogerçekçi model: 0/${m.keys} foto…`; }
 }
 function onSplats(m) {
@@ -743,6 +829,7 @@ function openResult(mesh, room, meta) {
   $("#resultTitle").textContent = meta.title || "3D oda modeli";
   $("#viewerInfo").textContent = mesh.idx ? `${mesh.tcount.toLocaleString("tr-TR")} üçgen` : `${mesh.vcount.toLocaleString("tr-TR")} nokta`;
   $("#saveServer").disabled = meta.source === "server";
+  $("#saveServer").classList.toggle("hidden", !!NATIVE); // yerel uygulamada kayıt zaten telefonda
   $("#dlObj").disabled = !mesh.idx; $("#dlSvg").disabled = $("#dlDxf").disabled = !(room && room.ok); $("#dlClean").disabled = !current.clean;
   updateExportButtons();
   log(meta.source === "server" ? "Sunucudan yüklendi: " + meta.file : meta.ms ? `Mesh ve oda analizi ${Math.round(meta.ms)} ms sürdü.` : "");
@@ -793,6 +880,12 @@ function renderDims(room, meta) {
   if (seen < tot * 0.6) notes.push(`Zeminin yalnızca ~%${Math.round((100 * seen) / tot)}'i görüldü (mobilya altı normaldir).`);
   if (multi) notes.push("Odalar kapı ve dar geçitlerden ayrıldı. Ortak kapı her iki odanın duvar listesinde görünür.");
   notes.push("Net duvar alanından kapı ve pencereler düşülmüştür. Ölçüler ARCore derinliğine dayanır; tipik hata %1–3.");
+  const fr = meta && meta.native && meta.native.focus;
+  if (fr) notes.push(fr.ok
+    ? `Odak ile mesafe: mercek odağından hesaplanan mesafe ARCore derinliğiyle karşılaştırıldı (${fr.tested} bağımsız kare, ${fmtM(fr.dRange[0])}–${fmtM(fr.dRange[1])}): ortanca sapma %${(fr.medRelErr * 100).toFixed(1)}, %90'ı %${(fr.p90RelErr * 100).toFixed(1)} içinde. Ölçüler derinlikten alınır; odak bağımsız bir sağlama olarak kullanılır.`
+    : `Odak ile mesafe hesaplanamadı: ${fr.reason} (${fr.settled}/${fr.frames} kare odaklıydı).`);
+  const nm = meta && meta.native && meta.native.meta;
+  if (nm) notes.push(`Yerel tarama: ${nm.device.manufacturer} ${nm.device.model}, kamera ${nm.cameraConfig.cpu || "?"}${nm.cameraConfig.depthSensor ? " + ToF" : ""}, ${nm.frames} derinlik karesi, ${nm.keys} tam çözünürlüklü foto; düşük güvenli derinlik pikselleri atıldı.`);
   $("#dimsNote").innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join("");
 }
 
@@ -977,6 +1070,7 @@ function plyBuffer() {
   return C.writePLY(current.mesh, "RoomScan 3D\nreport " + JSON.stringify(reportOf()) + "\ntraj " + JSON.stringify(traj));
 }
 function download(name, data, type) {
+  if (NATIVE) { nativeSave(name, data, type); return; }
   const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([data], { type })); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
@@ -1043,6 +1137,20 @@ $("#plyFile").onchange = async (e) => { const f = e.target.files[0]; if (f) open
 
 async function loadScanList() {
   const ul = $("#scanList");
+  if (NATIVE) {
+    let list = []; try { list = JSON.parse(NATIVE.listScans()); } catch {}
+    if (!list.length) { ul.innerHTML = '<li class="small">Henüz kayıtlı tarama yok.</li>'; return; }
+    ul.innerHTML = "";
+    for (const s of list) {
+      const li = document.createElement("li");
+      li.innerHTML = `<span>${esc(s.id.replace("tarama_", ""))}<br><span class="small">${s.frames} kare · ${s.keys} foto · ${(s.size / 1048576).toFixed(0)} MB</span></span>`;
+      const b = document.createElement("button"); b.className = "btn"; b.textContent = "Aç"; b.onclick = () => importNative(s.id);
+      const d = document.createElement("button"); d.className = "btn"; d.textContent = "Sil";
+      d.onclick = () => { if (confirm("Bu tarama silinsin mi?")) { NATIVE.deleteScan(s.id); loadScanList(); } };
+      li.appendChild(b); li.appendChild(d); ul.appendChild(li);
+    }
+    return;
+  }
   try {
     const r = await fetch("/api/scans"); const j = await r.json(); if (!j.ok) throw new Error(j.error);
     if (!j.scans.length) { ul.innerHTML = '<li class="small">Henüz kayıtlı tarama yok.</li>'; return; }
@@ -1089,6 +1197,8 @@ $("#pBack").onclick = () => {
 };
 
 $("#startAR").onclick = startAR;
+$("#startNative").onclick = () => NATIVE.startScan();
+$("#showCaps").onclick = showCaps;
 checkSupport(); loadScanList();
 </script>
 </body></html>

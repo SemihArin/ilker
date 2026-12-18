@@ -102,6 +102,7 @@
     */
     integrate(f) {
       const { depth, W, H, T, Tinv, P, M } = f;
+      const conf = f.conf || null, minConf = f.minConf ?? 40;
       const Minv = f.Minv || invertRigid(M);
       const vs = this.voxel, bs = vs * B, tr = this.trunc, minD = this.minDepth, maxD = this.maxDepth;
       const stamp = ++this.frames;
@@ -112,7 +113,7 @@
       for (let r = 0; r < H; r += 2) {
         for (let c = 0; c < W; c += 2) {
           const d = depth[r * W + c];
-          if (!(d > minD && d < maxD)) continue;
+          if (!(d > minD && d < maxD) || (conf && conf[r * W + c] < minConf)) continue;
           const u = (c + 0.5) / W, v = (r + 0.5) / H;
           const nx = Tinv[0] * u + Tinv[4] * v + Tinv[12], ny = Tinv[1] * u + Tinv[5] * v + Tinv[13];
           if (nx < 0 || nx > 1 || ny < 0 || ny > 1) continue;
@@ -133,10 +134,12 @@
       let edge = null;
       if (this.edgeFilter !== false) {
         edge = new Uint8Array(W * H);
+        // güveni düşük pikseller geçersiz sayılır (yoksa her hatalı ölçüm komşularını da "kenar" yapar)
+        const ok = (i) => depth[i] > 0 && (!conf || conf[i] >= minConf);
         for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
-          const i = r * W + c, d = depth[i]; if (!(d > 0)) continue;
+          const i = r * W + c, d = depth[i]; if (!ok(i)) continue;
           const lim = 0.04 + 0.03 * d * d;
-          if ((c + 1 < W && depth[i + 1] > 0 && Math.abs(depth[i + 1] - d) > lim) || (r + 1 < H && depth[i + W] > 0 && Math.abs(depth[i + W] - d) > lim)) {
+          if ((c + 1 < W && ok(i + 1) && Math.abs(depth[i + 1] - d) > lim) || (r + 1 < H && ok(i + W) && Math.abs(depth[i + W] - d) > lim)) {
             edge[i] = 1; if (c + 1 < W) edge[i + 1] = 1; if (r + 1 < H) edge[i + W] = 1;
           }
         }
@@ -164,11 +167,14 @@
           if (col < 0 || col >= W || row < 0 || row >= H) continue;
           const d = depth[row * W + col];
           if (!(d > minD && d < maxD) || (edge && edge[row * W + col])) continue;
+          // ARCore ham derinlik güveni (yalnızca yerel uygulamada; WebXR vermez): düşük güvenli ölçüm atılır, kalanı ağırlıklanır
+          let cw = 1;
+          if (conf) { const q = conf[row * W + col]; if (q < minConf) continue; cw = q / 255; }
           const sdf = d - zc;
           if (sdf < -tr) continue; // yüzeyin çok arkası: gözlenmedi
           const val = sdf >= tr ? 1 : sdf / tr;
           // ARCore derinlik hatası mesafeyle büyür → yakın ölçümler daha ağır
-          const wm = Math.min(1, Math.max(0.1, 1.5 / (d * d)));
+          const wm = Math.min(1, Math.max(0.1, 1.5 / (d * d))) * cw;
           const i = (z * B + y) * B + x;
           const w0 = b.w[i], nw = w0 + wm;
           b.t[i] = (b.t[i] * w0 + val * wm) / nw;
@@ -1547,18 +1553,25 @@
     let rays = 0, hits = 0;
     const add = (kf) => {
       const { depth, W, H, T, P: Pm, M, color, CW, CH } = kf, flip = !!kf.colorFlip;
+      const Pc = kf.Pc || Pm, q0 = [0, 0, 0]; // Pc: renk görüntüsünün projeksiyonu (derinlikten farklı kırpma/en-boy olabilir)
       const sharp = kf.sharpness ?? 1;
       const ox = M[12], oy = M[13], oz = M[14];
       for (let cy = 0; cy < CH; cy += stride) for (let cx = 0; cx < CW; cx += stride) {
         const nx = (cx + 0.5) / CW, ny = flip ? (cy + 0.5) / CH : 1 - (cy + 0.5) / CH;
+        // piksel ışını (görüş uzayında z = −1) → derinlik görüntüsündeki yeri
+        unprojectToView(Pc, nx, ny, 1, q0);
+        const clx = Pm[0] * q0[0] + Pm[4] * q0[1] + Pm[8] * q0[2] + Pm[12], cly = Pm[1] * q0[0] + Pm[5] * q0[1] + Pm[9] * q0[2] + Pm[13];
+        const clw = Pm[3] * q0[0] + Pm[7] * q0[1] + Pm[11] * q0[2] + Pm[15];
+        const dnx = (clx / clw + 1) * 0.5, dny = (1 - cly / clw) * 0.5;
         // ham derinlik: en yakın piksel (kenar karışımını önlemek için doğrusal değil)
-        const u = T[0] * nx + T[4] * ny + T[12], v = T[1] * nx + T[5] * ny + T[13];
+        const u = T[0] * dnx + T[4] * dny + T[12], v = T[1] * dnx + T[5] * dny + T[13];
         const dc = Math.floor(u * W), dr = Math.floor(v * H);
         if (dc < 0 || dc >= W || dr < 0 || dr >= H) continue;
         const d = depth[dr * W + dc];
         if (!(d > vol.minDepth && d < maxD)) continue;
+        if (kf.conf && kf.conf[dr * W + dc] < 40) continue;
         rays++;
-        unprojectToView(Pm, nx, ny, d, p);
+        p[0] = q0[0] * d; p[1] = q0[1] * d; p[2] = -d;
         const vl = Math.hypot(p[0], p[1], p[2]);
         // dünya ışını
         const vx = p[0] / vl, vy = p[1] / vl, vz = p[2] / vl;
@@ -1716,7 +1729,7 @@
     const cams = [], imgs = [];
     const maxPts = opts.maxPoints || 200000;
     keyframes.forEach((kf, i) => {
-      const { P, M, CW, CH } = kf, Wd = kf.imgW || CW, Hd = kf.imgH || CH;
+      const { M, CW, CH } = kf, P = kf.Pc || kf.P, Wd = kf.imgW || CW, Hd = kf.imgH || CH;
       const fx = P[0] * Wd / 2, fy = P[5] * Hd / 2, cx = (1 - P[8]) * Wd / 2, cy = (1 + P[9]) * Hd / 2;
       cams.push(`${i + 1} PINHOLE ${Wd} ${Hd} ${fx.toFixed(4)} ${fy.toFixed(4)} ${cx.toFixed(4)} ${cy.toFixed(4)}`);
       // dünya'(Y aşağı) → kamera(OpenCV): D · M⁻¹ · G⁻¹,  D = G = diag(1,−1,−1)
@@ -1821,10 +1834,78 @@
     return n ? s2 / n - (s / n) ** 2 : 0;
   }
 
+
+  /* ================================================================
+     Yerel uygulama kaydı (Android, ARCore): frames.bin
+     Her kare: 128 bayt başlık (küçük endian) + derinlik u16 (mm) W×H + güven u8 W×H + renk RGB CW×CH.
+     Başlık: magic "RS3F", başlık boyu, t (f64), poz 16×f32 (kamera→dünya, OpenGL kamera, görüntü okuma yönünde),
+     W, H, fx, fy, cx, cy (derinlik pikselinde), CW, CH, odak diyoptrisi, mercek durumu, AF durumu, merkez derinliği.
+     Biçim Kotlin tarafındaki RecordFormat ile aynıdır (iki tarafın testleri ortak örnek dosyayla sınar).
+     ================================================================ */
+  function projFromIntrinsics(W, H, fx, fy, cx, cy) {
+    const P = new Float32Array(16);
+    P[0] = 2 * fx / W; P[8] = 1 - 2 * cx / W; P[5] = 2 * fy / H; P[9] = 2 * cy / H - 1; P[10] = -1.0002; P[11] = -1; P[14] = -0.02;
+    return P;
+  }
+  const I4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  function* nativeFrames(buf) {
+    const dv = new DataView(buf instanceof ArrayBuffer ? buf : buf.buffer, buf.byteOffset || 0, buf.byteLength);
+    const base = buf.byteOffset || 0, ab = buf instanceof ArrayBuffer ? buf : buf.buffer;
+    let o = 0, idx = 0;
+    while (o + 128 <= dv.byteLength) {
+      if (dv.getInt32(o, true) !== 0x52533346) throw new Error("kayıt bozuk (kare " + idx + ")");
+      const hs = dv.getInt32(o + 4, true), t = dv.getFloat64(o + 8, true);
+      const M = new Float32Array(16); for (let k = 0; k < 16; k++) M[k] = dv.getFloat32(o + 16 + k * 4, true);
+      const W = dv.getInt32(o + 80, true), H = dv.getInt32(o + 84, true);
+      const fx = dv.getFloat32(o + 88, true), fy = dv.getFloat32(o + 92, true), cx = dv.getFloat32(o + 96, true), cy = dv.getFloat32(o + 100, true);
+      const CW = dv.getInt32(o + 104, true), CH = dv.getInt32(o + 108, true);
+      const focusD = dv.getFloat32(o + 112, true), lensState = dv.getInt32(o + 116, true), afState = dv.getInt32(o + 120, true), centerDepth = dv.getFloat32(o + 124, true);
+      const size = hs + W * H * 3 + CW * CH * 3;
+      if (o + size > dv.byteLength) break; // yarım kalmış son kare
+      const d16 = new Uint8Array(ab, base + o + hs, W * H * 2);
+      const depth = new Float32Array(W * H), dd = new DataView(d16.buffer, d16.byteOffset, d16.byteLength);
+      for (let i = 0; i < W * H; i++) depth[i] = dd.getUint16(i * 2, true) * 0.001;
+      const conf = new Uint8Array(ab, base + o + hs + W * H * 2, W * H).slice();
+      const rgb = new Uint8Array(ab, base + o + hs + W * H * 3, CW * CH * 3);
+      const color = new Uint8Array(CW * CH * 4);
+      for (let i = 0; i < CW * CH; i++) { color[i * 4] = rgb[i * 3]; color[i * 4 + 1] = rgb[i * 3 + 1]; color[i * 4 + 2] = rgb[i * 3 + 2]; color[i * 4 + 3] = 255; }
+      yield { index: idx, t, M, W, H, fx, fy, cx, cy, focusD, lensState, afState, centerDepth,
+        frame: { depth, conf, W, H, T: I4, Tinv: I4, P: projFromIntrinsics(W, H, fx, fy, cx, cy), M, color, CW, CH, colorFlip: true } };
+      o += size; idx++;
+    }
+  }
+
+  // Odak → mesafe raporu: odak sabitlenmiş karelerde mercek diyoptrisi ile merkezdeki ARCore derinliği.
+  // 1/d = a·D + b modeli; kareler ikiye bölünür (çift/tek): biriyle kurulur, öbürüyle sınanır (dürüst hata).
+  function focusReport(samples) {
+    const ok = samples.filter((s) => s.lensState === 0 && (s.afState === 2 || s.afState === 4) && s.focusD > 0.05 && s.focusD < 20 && s.centerDepth > 0.2 && s.centerDepth < 6);
+    const out = { frames: samples.length, settled: ok.length };
+    if (ok.length < 20) return Object.assign(out, { ok: false, reason: "yeterli odaklı kare yok" });
+    const fit = (arr) => {
+      const xs = arr.map((s) => s.focusD), ys = arr.map((s) => 1 / s.centerDepth), sl = [];
+      const step = Math.max(1, Math.floor(arr.length / 80));
+      for (let i = 0; i < arr.length; i += step) for (let j = i + 1; j < arr.length; j += step) if (Math.abs(xs[j] - xs[i]) > 0.05) sl.push((ys[j] - ys[i]) / (xs[j] - xs[i]));
+      if (sl.length < 10) return null;
+      sl.sort((p, q) => p - q); const a = sl[sl.length >> 1];
+      const ints = xs.map((x, k) => ys[k] - a * x).sort((p, q) => p - q);
+      return { a, b: ints[ints.length >> 1] };
+    };
+    const xsAll = ok.map((s) => s.focusD).sort((p, q) => p - q);
+    out.diopterRange = [xsAll[Math.floor(xsAll.length * 0.05)], xsAll[Math.floor(xsAll.length * 0.95)]];
+    if (out.diopterRange[1] - out.diopterRange[0] < 0.15) return Object.assign(out, { ok: false, reason: "hep aynı mesafeye odaklanıldı" });
+    const tr = ok.filter((_, i) => i % 2 === 0), te = ok.filter((_, i) => i % 2 === 1);
+    const m = fit(tr); if (!m) return Object.assign(out, { ok: false, reason: "eğim kestirilemedi" });
+    const errs = te.map((s) => { const inv = m.a * s.focusD + m.b; return inv > 0.05 ? Math.abs(1 / inv - s.centerDepth) / s.centerDepth : 1; }).sort((p, q) => p - q);
+    const all = fit(ok) || m;
+    return Object.assign(out, { ok: true, a: all.a, b: all.b, medRelErr: errs[errs.length >> 1], p90RelErr: errs[Math.floor(errs.length * 0.9)], tested: te.length,
+      dRange: [Math.min(...ok.map((s) => s.centerDepth)), Math.max(...ok.map((s) => s.centerDepth))] });
+  }
+
   return {
     mul4, perspective, lookAt, invertRigid, unprojectToView, transformPoint,
     TSDFVolume, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
     writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, triangulate,
+    projFromIntrinsics, nativeFrames, focusReport,
     SplatBuilder, buildSplats, fillSplatHoles, splatsFromMesh, writeSplatPLY, parseSplatPLY, colmapModel, zipStore, crc32, encodePNG, sharpness,
   };
 });

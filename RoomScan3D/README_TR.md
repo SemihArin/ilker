@@ -92,7 +92,29 @@ eğitim yapılmadığı için bu bir **ön izleme kalitesidir**, eğitim için C
 > Sentetik veri gerçek ARCore'dan daha temizdir. Gerçek cihazda beklenen doğruluk, ARCore derinliğinin
 > sınırıdır: 0,5–4 m'de tipik hata %1–3. Duvar düzlemlerine yapıştırma bu gürültünün çoğunu ortalar.
 
-## Gereksinimler
+## Yerel Android uygulaması (önerilen)
+
+`../RoomScan3D-Android/` aynı arayüzü bir APK içinde çalıştırır; Termux ve sunucu gerekmez. Taramayı Chrome
+yerine doğrudan ARCore SDK ile yapar, bu yüzden WebXR'ın vermediği bilgilere erişir:
+
+- **Ham derinlik + güven haritası** (`acquireRawDepthImage16Bits`, `acquireRawDepthConfidenceImage`):
+  güveni düşük pikseller füzyona girmez, kalanlar güvenle ağırlıklandırılır.
+- **Mercek odağı:** her karede `LENS_FOCUS_DISTANCE` okunur; odak oturmuş karelerde odak→mesafe ilişkisi
+  (`1/d = a·D + b`) ARCore derinliğine göre kalibre edilir ve ayrılmış karelerde hata raporlanır
+  ("Odak ile mesafe … ortanca sapma %…"). Odak, ARCore derinliğinden **daha kaba** bir ölçüdür; bağımsız bir
+  sağlama olarak kullanılır, ölçünün kendisi olarak değil.
+- **Tam çözünürlüklü anahtar kareler** ve kameranın **gerçek iç parametreleri** (fotoğraf modeli ve COLMAP için).
+- **ToF derinlik sensörü** varsa ARCore yapılandırmasında öncelikli seçilir.
+- **"Telefonun yetenekleri" ekranı:** tüm kameralar (odak uzaklığı, görüş açısı, odak kalibrasyonu, eş zamanlı
+  açılabilen kamera çiftleri) ve ARCore desteği.
+
+**Sınır:** ARCore aynı anda yalnızca bir kamerayı kullanır; tarama sırasında ikinci lens açılamaz. Geniş açı
+ve makro lens yetenek ekranında görünür ama taramaya katılmaz.
+
+Kurulum: APK'yı telefona kopyalayıp aç ("bilinmeyen kaynaklar" izni gerekir). Play Store'dan
+**Google Play Services for AR** kurulu olmalı. Redmi Note 12 Pro, ARCore Depth API listesinde yer alıyor.
+
+## Gereksinimler (tarayıcı sürümü)
 
 - **ARCore Depth API destekli** Android telefon ([liste](https://developers.google.com/ar/devices)).
 - **Google Play Services for AR** ve güncel **Chrome**.
@@ -163,7 +185,7 @@ node server.js        # → https://TELEFON_IP:8080
 - `tsdf-worker.js`: TSDF füzyonu, mesh çıkarımı, anahtar kareler ve splat üretimi (Web Worker)
 - `scan-core.js`: TSDF, Surface Nets, oda analizi, temiz model, splatlar, PLY/OBJ/SVG/DXF/3DGS/COLMAP/ZIP (tarayıcı, Worker ve Node'da ortak)
 - `server.js`: bağımlılıksız sunucu (`/api/scan`, `/api/scans`, `/api/capture`, isteğe bağlı HTTPS)
-- `test/`: sentetik sahne, çekirdek testi, tarayıcı testi
+- `test/`: sentetik sahne, çekirdek, splat, tarayıcı, yerel kayıt (`native.test.js`) ve yerel uygulama arayüzü (`native-browser.test.js`) testleri
 - `tools/`: gerçek veri (TUM RGB-D) dönüştürücü, mesh doğrulaması (`tum_eval.js`), splat yeni görüş testi (`tum_splat.js`)
 
 ## Kaynaklar
@@ -172,6 +194,8 @@ node server.js        # → https://TELEFON_IP:8080
 - ARCore Raw Depth: https://developers.google.com/ar/develop/java/depth/raw-depth
 - Chisel, mobilde TSDF: https://personalrobotics.cs.washington.edu/publications/dryanovski2017chisel.pdf
 - ARCore + TSDF (ISPRS 2022): https://isprs-archives.copernicus.org/articles/XLIII-B2-2022/201/2022/
+- ARCore desteklenen cihazlar: https://developers.google.com/ar/devices
+- ARCore Camera2 / ImageMetadata: https://developers.google.com/ar/reference/java/com/google/ar/core/ImageMetadata
 - TUM RGB-D veri kümesi (gerçek veri doğrulaması, `tools/`): https://cvg.cit.tum.de/data/datasets/rgbd-dataset
 - 3D Gaussian Splatting (Kerbl ve ark. 2023): https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/
 - 2D Gaussian Splatting (Huang ve ark. 2024): https://surfsplatting.github.io/
