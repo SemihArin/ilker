@@ -13,7 +13,9 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
 import android.view.Gravity
 import android.view.Surface
 import android.view.ViewGroup
@@ -22,6 +24,14 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebMessage
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.WebViewAssetLoader
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Camera
 import com.google.ar.core.Config
@@ -57,6 +67,12 @@ import kotlin.math.roundToInt
  *  - otomatik odak açık (ARCore varsayılanı sabit odaktır → yakın çekimler bulanık)
  *  - ToF derinlik sensörü varsa onu kullanan kamera yapılandırması
  * Kayıt, uygulama içindeki web arayüzünde (scan-core.js) işlenir: TSDF, mesh, oda, splat.
+ *
+ * "room" (sanal oda) modunda ayrıca:
+ *  - yoğun derinlik (ARCore AUTOMATIC): ham derinliğin boş/güvensiz pikselleri düzgünleştirilmiş derinlikle,
+ *    düşük ağırlıkla doldurulur → algılanan yüzey çok daha fazla
+ *  - ekranın altındaki pencerede (live.html) canlı sanal oda: kareler oraya da gider; RoomTracker telefonu
+ *    o ana kadar kurulan odaya hizalar (küçük sapma yok sayılır, sıçrama düzeltilir, kaybolunca yeniden bulunur)
  */
 class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private lateinit var glView: GLSurfaceView
@@ -95,11 +111,20 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private var firstFrameDims: IntArray? = null
     private var hudTick = 0
     private var lensInfo: JSONObject? = null
+    private var mode = "normal"
+    private val room get() = mode == "room"
+    private var live: WebView? = null
+    @Volatile private var liveReady = false
+    @Volatile private var liveState = ""
+    @Volatile private var liveLost = 0
+    @Volatile private var liveInfo = ""
+    private var resumeBtn: Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val id = "tarama_" + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
+        mode = intent.getStringExtra("mode") ?: "normal"
+        val id = (if (room) "oda_" else "tarama_") + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
         dir = File(File(filesDir, "scans"), id).apply { mkdirs() }
         File(dir, "keys").mkdirs()
 
@@ -119,9 +144,28 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         root.addView(top, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(12, 12, 12, 48) }
         pauseBtn = Button(this).apply { text = "Duraklat"; setOnClickListener { scanning = !scanning; text = if (scanning) "Duraklat" else "Devam et" } }
-        val clearBtn = Button(this).apply { text = "Noktaları gizle"; setOnClickListener { cloud.clear() } }
+        val clearBtn = Button(this).apply { text = "Noktaları sil"; setOnClickListener { glView.queueEvent { cloud.clear() } } }
         val finishBtn = Button(this).apply { text = "Bitir"; setOnClickListener { finishScan() } }
         bar.addView(pauseBtn); bar.addView(clearBtn); bar.addView(finishBtn)
+        if (room) {
+            resumeBtn = Button(this).apply { text = "Yeni bölge"; visibility = android.view.View.GONE; setOnClickListener { live?.evaluateJavascript("liveResume()", null); visibility = android.view.View.GONE } }
+            bar.addView(resumeBtn)
+            // Canlı sanal oda penceresi: ekranın alt üçte biri, düğmelerin üstünde
+            val loader = WebViewAssetLoader.Builder().addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this)).build()
+            live = WebView(this).apply {
+                settings.javaScriptEnabled = true; settings.domStorageEnabled = true; settings.allowFileAccess = false
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? = loader.shouldInterceptRequest(request.url)
+                }
+                addJavascriptInterface(LiveBridge(), "RoomScanLive")
+                setBackgroundColor(0xFF0B0D12.toInt())
+                loadUrl("https://appassets.androidplatform.net/assets/www/live.html")
+            }
+            val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.32).toInt(), Gravity.BOTTOM)
+            lp.bottomMargin = (resources.displayMetrics.density * 76).toInt(); lp.leftMargin = 16; lp.rightMargin = 16
+            root.addView(live, lp)
+        }
         root.addView(bar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         setContentView(root)
         out = BufferedOutputStream(FileOutputStream(File(dir, "frames.bin")), 1 shl 20)
@@ -142,6 +186,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                 Capabilities.pickConfig(s)?.let { s.cameraConfig = it; configInfo = Capabilities.describe(it) }
                 val cfg = Config(s)
                 depthModeName = when {
+                    // sanal oda: yoğun derinlik (ham derinlik + güven de bu kipte alınabilir)
+                    room && s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> { cfg.depthMode = Config.DepthMode.AUTOMATIC; "automatic+raw" }
                     s.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY) -> { cfg.depthMode = Config.DepthMode.RAW_DEPTH_ONLY; "raw" }
                     s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> { cfg.depthMode = Config.DepthMode.AUTOMATIC; "automatic" }
                     else -> ""
@@ -168,6 +214,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
 
     override fun onDestroy() {
         super.onDestroy()
+        live?.destroy(); live = null
         session?.close(); session = null
         io.shutdown()
     }
@@ -225,9 +272,13 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         sb.append("   Odak: ${if (lastFocusD > 0) "%.2f D".format(lastFocusD) else "—"}")
         if (!fd.isNaN()) sb.append(" → ${fmtM(fd)} (sapma ±${(focus.medRelErr * 100).roundToInt()}%, ${focus.samples} örnek)")
         else sb.append(" (kalibrasyon: ${focus.samples}/12 örnek)")
+        if (room) sb.append("\nSanal oda: ${when (liveState) { "ok" -> "takipte"; "pending" -> "fark doğrulanıyor"; "lost" -> "KONUM KAYBOLDU"; "init" -> "oda kuruluyor"; else -> "hazırlanıyor" }} $liveInfo · ${cloud.size} nokta")
+        else sb.append("\n${cloud.size} nokta (kalıcı)")
         hud.text = sb.toString()
+        resumeBtn?.visibility = if (liveState == "lost" && liveLost > 25) android.view.View.VISIBLE else android.view.View.GONE
         warn.text = when {
             trackMsg.isNotEmpty() -> trackMsg
+            room && liveState == "lost" -> "Konum kayboldu: telefonu daha önce taradığın bir duvara çevir"
             omega > 1.2f -> "Çok hızlı. Daha yavaş dön"
             else -> ""
         }
@@ -270,11 +321,12 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                 if (mv < 0.02f && ang < 0.035f && t - lastRecT < 0.25) return
             }
             val confImg = try { frame.acquireRawDepthConfidenceImage() } catch (e: NotYetAvailableException) { return }
-            confImg.use { record(frame, cam, t, pose, depthImg, it, lensState, afState) }
+            val full = if (depthModeName == "automatic+raw") try { frame.acquireDepthImage16Bits() } catch (_: Exception) { null } else null
+            try { confImg.use { record(frame, cam, t, pose, depthImg, it, lensState, afState, full) } } finally { full?.close() }
         } finally { depthImg.close() }
     }
 
-    private fun record(frame: Frame, cam: Camera, t: Double, pose: FloatArray, depthImg: Image, confImg: Image, lensState: Int, afState: Int) {
+    private fun record(frame: Frame, cam: Camera, t: Double, pose: FloatArray, depthImg: Image, confImg: Image, lensState: Int, afState: Int, full: Image? = null) {
         val W = depthImg.width; val H = depthImg.height
         val dp = depthImg.planes[0]; val dbuf = dp.buffer.order(ByteOrder.LITTLE_ENDIAN)
         val depth = ShortArray(W * H)
@@ -282,6 +334,17 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         val cp = confImg.planes[0]; val cbuf = cp.buffer
         val conf = ByteArray(W * H)
         for (r in 0 until H) for (c in 0 until W) conf[r * W + c] = cbuf.get(r * cp.rowStride + c * cp.pixelStride)
+        // Sanal oda: ham derinliğin boş ya da güvensiz pikselleri ARCore'un yoğun (düzgünleştirilmiş) derinliğiyle doldurulur.
+        // Güven 50/255 → füzyonda düşük ağırlık; gerçek ölçüm olan ham piksel her zaman önceliklidir.
+        if (full != null && full.width == W && full.height == H) {
+            val fp = full.planes[0]; val fb = fp.buffer.order(ByteOrder.LITTLE_ENDIAN)
+            for (r in 0 until H) for (c in 0 until W) {
+                val i = r * W + c
+                if (depth[i].toInt() != 0 && (conf[i].toInt() and 255) >= 40) continue
+                val d = fb.getShort(r * fp.rowStride + c * fp.pixelStride).toInt() and 0xffff
+                if (d in 300..4500) { depth[i] = d.toShort(); conf[i] = 50 }
+            }
+        }
 
         // Derinlik görüntüsü GPU doku görüntüsüyle hizalı: doku iç parametreleri derinlik çözünürlüğüne ölçeklenir
         val ti = cam.textureIntrinsics
@@ -345,10 +408,18 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         lastRecPose = pose; lastRecT = t
         val enc = RecordFormat.encode(rec)
         io.execute { out?.write(enc); bytes += enc.size }
+        // canlı sanal oda: pencere hazırsa kareyi oraya da gönder (meşgulse atla: kayıt eksiksiz, canlı görünüm seyrekleşir)
+        if (room && liveReady) {
+            liveReady = false
+            io.execute {
+                val b64 = Base64.encodeToString(enc, Base64.NO_WRAP)
+                runOnUiThread { try { live?.postWebMessage(WebMessage(b64), Uri.parse("*")) } catch (_: Exception) { liveReady = true } }
+            }
+        }
         keyJob?.let { io.execute(it) }
 
-        // Ekrandaki nokta bulutu: 4 pikselde bir, dünya koordinatında
-        val step = 4; val pts = FloatArray((W / step + 1) * (H / step + 1) * 4); var n = 0
+        // Ekrandaki nokta bulutu: 3 pikselde bir, dünya koordinatında; kalıcı (5 cm hücre başına bir nokta)
+        val step = 3; val pts = FloatArray((W / step + 1) * (H / step + 1) * 4); var n = 0
         for (r in 0 until H step step) for (c in 0 until W step step) {
             val i = r * W + c; val d = (depth[i].toInt() and 0xffff) / 1000f
             if (d <= 0.2f || d > 5f) continue
@@ -360,7 +431,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             pts[n * 4 + 2] = pose[2] * xc + pose[6] * yc + pose[10] * zc + pose[14]
             pts[n * 4 + 3] = cf; n++
         }
-        if (frames % 2 == 0) cloud.add(pts, n)
+        cloud.add(pts, n)
     }
 
     private fun clamp(v: Float): Byte = min(255f, max(0f, v)).toInt().toByte()
@@ -374,7 +445,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             try { out?.flush(); out?.close() } catch (_: Exception) {}
             out = null
             val meta = JSONObject().apply {
-                put("format", "roomscan3d-native"); put("version", 1)
+                put("format", "roomscan3d-native"); put("version", 1); put("mode", mode)
                 put("device", JSONObject().apply { put("manufacturer", Build.MANUFACTURER); put("model", Build.MODEL); put("sdk", Build.VERSION.SDK_INT) })
                 put("cameraConfig", configInfo ?: JSONObject()); put("depthMode", depthModeName)
                 put("frames", frames); put("keys", keys.length()); put("bytes", bytes)
@@ -396,4 +467,16 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() { finishScan() }
+
+    /** live.html → yerel: sonraki kareyi iste, takip durumunu bildir */
+    inner class LiveBridge {
+        @JavascriptInterface fun ready() { liveReady = true }
+        @JavascriptInterface fun status(json: String) {
+            try {
+                val o = JSONObject(json); liveState = o.optString("state"); liveLost = o.optInt("lost")
+                val st = o.optJSONObject("stats")
+                if (st != null) liveInfo = "· ${st.optInt("corrections")} düzeltme · ${st.optInt("relocs")} yeniden bulma"
+            } catch (_: Exception) {}
+        }
+    }
 }

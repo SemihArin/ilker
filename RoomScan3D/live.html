@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sanal oda</title>
+<!-- Yerel uygulamanın tarama ekranındaki "sanal oda" penceresi. Kayıt edilen her kare (frames.bin biçiminde) buraya da
+     gelir: işçi TSDF'i kurar, RoomTracker telefonu odaya hizalar; maket + telefon çizilir, durum yerel tarafa bildirilir. -->
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0d12;color:#fff;font:12px system-ui,sans-serif}
+#cv{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.rs{position:absolute;left:8px;top:8px;right:8px;display:flex;gap:6px;flex-wrap:wrap;pointer-events:none}
+.chip{background:#05090ddd;border:1px solid #ffffff22;border-radius:99px;padding:5px 9px}
+.chip.ok{border-color:#5cffb0aa;color:#c9ffe6}.chip.todo{border-color:#ffc35caa;color:#ffe7b8}.chip.bad{border-color:#ff6b6baa;color:#ffd0d0}
+.hidden{display:none}
+#vw{position:absolute;right:8px;bottom:8px;background:#1b2130;color:#fff;border:1px solid #ffffff33;border-radius:10px;padding:6px 10px;font:12px system-ui}
+</style></head><body>
+<canvas id="cv"></canvas>
+<div class="rs"><span class="chip" id="st">Sanal oda: hazırlanıyor</span><span class="chip hidden" id="ev"></span><span class="chip" id="info"></span></div>
+<button id="vw">Üstten</button>
+<script src="scan-core.js"></script>
+<script src="room-view.js"></script>
+<script>
+"use strict";
+const C = ScanCore, B = window.RoomScanLive || null, $ = (q) => document.querySelector(q);
+const settings = Object.assign({ voxel: 0.03, range: 4 }, JSON.parse(localStorage.getItem("rs3d") || "{}"));
+const rv = RoomView($("#cv"));
+let worker = null, previewBusy = false, lastPreview = 0, previewEvery = 1500, frames = 0, last = null, evTimer = 0;
+const TXT = { init: "Sanal oda: oda kuruluyor", ok: "Sanal oda: takipte", pending: "Sanal oda: fark doğrulanıyor", lost: "Sanal oda: konum kayboldu" };
+
+(async () => {
+  const [core, wk] = await Promise.all([fetch("scan-core.js").then((r) => r.text()), fetch("tsdf-worker.js").then((r) => r.text())]);
+  worker = new Worker(URL.createObjectURL(new Blob([core, "\n", wk.replace(/importScripts\([^)]*\);?/, "")], { type: "text/javascript" })));
+  worker.onmessage = onMsg;
+  worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range, track: true } });
+  if (B) B.ready();
+})();
+
+// Yerel taraftan kare: base64 (RecordFormat). postWebMessage ya da evaluateJavascript ile gelir.
+function liveFrame(b64) {
+  if (!worker) return;
+  const bin = atob(b64), u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  for (const r of C.nativeFrames(u8)) {
+    const f = r.frame; f.t = r.t;
+    worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.conf.buffer, f.color.buffer]);
+  }
+}
+window.liveFrame = liveFrame;
+window.addEventListener("message", (e) => { if (typeof e.data === "string" && e.data.length > 100) liveFrame(e.data); });
+window.liveResume = () => worker && worker.postMessage({ type: "resume" });
+
+function onMsg(e) {
+  const m = e.data;
+  if (m.type === "integrated") {
+    frames++;
+    const tr = m.track;
+    if (tr) {
+      last = tr;
+      rv.setPhone(tr.M, tr.state === "ok" && !tr.integrate ? "held" : tr.state);
+      const st = $("#st"); st.textContent = TXT[tr.state] || tr.state; st.className = "chip " + (tr.state === "lost" ? "bad" : tr.state === "ok" ? "ok" : "todo");
+      if (tr.event) {
+        const j = tr.jump ? ` (${Math.round(tr.jump.t * 100)} cm, ${Math.round((tr.jump.r * 180) / Math.PI)}°)` : "";
+        const ev = $("#ev"); ev.textContent = tr.event === "relocalized" ? "Yeniden bulundu" + j + (tr.replayed ? ` · ${tr.replayed} kare geri işlendi` : "") : tr.event === "corrected" ? "Kayma düzeltildi" + j : tr.event === "accepted" ? "Telefon konumu doğrulandı" + (tr.replayed ? ` · ${tr.replayed} kare geri işlendi` : "") : "Yeni bölge";
+        ev.classList.remove("hidden"); clearTimeout(evTimer); evTimer = setTimeout(() => ev.classList.add("hidden"), 4000);
+      }
+      const s = tr.stats;
+      $("#info").textContent = `${frames} kare · ${s.ignored} sapma yok sayıldı · ${s.corrections} düzeltme · ${s.relocs} yeniden bulma`;
+      if (B) B.status(JSON.stringify({ state: tr.state, integrate: tr.integrate, event: tr.event, jump: tr.jump, lost: tr.lost, stats: s, M: Array.from(tr.M) }));
+    }
+    if (B) B.ready(); // sonraki kareyi iste (yerel taraf meşgulken kare biriktirmez)
+  } else if (m.type === "preview") {
+    previewBusy = false;
+    if (m.mesh) rv.setMesh(m.mesh);
+    if (m.ms) previewEvery = Math.max(1200, Math.min(6000, m.ms * 5));
+  } else if (m.type === "error") { console.error(m.error); previewBusy = false; if (B) B.ready(); }
+}
+$("#vw").onclick = () => { const v = rv.view; v.mode = v.mode === "top" ? "follow" : "top"; $("#vw").textContent = v.mode === "top" ? "Arkadan" : "Üstten"; };
+(function loop() {
+  const now = performance.now();
+  if (worker && frames && !previewBusy && now - lastPreview > previewEvery) { previewBusy = true; lastPreview = now; worker.postMessage({ type: "preview" }); }
+  rv.draw();
+  requestAnimationFrame(loop);
+})();
+window.liveState = () => last;
+</script>
+</body></html>

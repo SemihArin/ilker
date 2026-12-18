@@ -64,14 +64,15 @@ class BackgroundRenderer {
 }
 
 /**
- * Taranan noktalar: son karelerin derinlik noktaları (dünya koordinatında) halka tamponda tutulur ve
- * güvene göre renklenir (yeşil: güvenilir, turuncu: düşük güven). Kullanıcı nereyi taradığını görür.
+ * Taranan noktalar KALICI tutulur: dünya 5 cm'lik hücrelere bölünür, her hücrede tek nokta (en güvenilir ölçüm).
+ * Böylece eski bölgeler unutulmaz; kullanıcı neresi tarandı, neresi eksik görür. Renk güvene göre
+ * (yeşil: güvenilir, turuncu: düşük güven).
  */
-class PointCloudRenderer(private val capacity: Int = 60000) {
+class PointCloudRenderer(private val capacity: Int = 250000, private val cell: Float = 0.05f) {
     private var prog = 0
     private val buf = floats(capacity * 4) // x, y, z, güven(0–1)
+    private val slot = HashMap<Long, Int>(capacity * 2)
     private var count = 0
-    private var head = 0
 
     fun create() {
         prog = program(
@@ -79,14 +80,23 @@ class PointCloudRenderer(private val capacity: Int = 60000) {
             "precision mediump float; varying float c; void main(){ vec2 d=gl_PointCoord-.5; if(dot(d,d)>.25) discard; gl_FragColor=vec4(mix(vec3(1.,.55,.1),vec3(.2,1.,.55),c),.85); }")
     }
 
+    private fun key(x: Float, y: Float, z: Float): Long {
+        val ix = kotlin.math.floor(x / cell).toLong() + 1_000_000; val iy = kotlin.math.floor(y / cell).toLong() + 1_000_000; val iz = kotlin.math.floor(z / cell).toLong() + 1_000_000
+        return (ix shl 42) or (iy shl 21) or iz
+    }
+
     fun add(xyzc: FloatArray, n: Int) {
         for (i in 0 until n) {
-            buf.position(head * 4); buf.put(xyzc, i * 4, 4)
-            head = (head + 1) % capacity; if (count < capacity) count++
+            val x = xyzc[i * 4]; val y = xyzc[i * 4 + 1]; val z = xyzc[i * 4 + 2]; val c = xyzc[i * 4 + 3]
+            val k = key(x, y, z)
+            val s = slot[k]
+            if (s != null) { if (buf.get(s * 4 + 3) < c) { buf.put(s * 4, x); buf.put(s * 4 + 1, y); buf.put(s * 4 + 2, z); buf.put(s * 4 + 3, c) } }
+            else if (count < capacity) { slot[k] = count; buf.position(count * 4); buf.put(xyzc, i * 4, 4); count++ }
         }
     }
 
-    fun clear() { count = 0; head = 0 }
+    val size: Int get() = count
+    fun clear() { count = 0; slot.clear() }
 
     fun draw(mvp: FloatArray, size: Float) {
         if (count == 0) return

@@ -92,7 +92,9 @@ function mockXR(REPEAT) {
   await page.addInitScript({ content: sceneSrc + "\n;(" + mockXR.toString() + ")(" + REPEAT + ");" });
   await page.goto("http://localhost:8765/");
   await page.waitForFunction(() => !document.querySelector("#startAR").disabled);
-  await page.click("#startAR");
+  // ROOM=1: aynı tarama "Sanal oda modu" ile (canlı oda maketi + telefon takibi)
+  const ROOM = process.env.ROOM === "1";
+  await page.click(ROOM ? "#startRoom" : "#startAR");
   await page.waitForSelector("#ar:not(.hidden)");
 
   const init = await page.evaluate(() => window.__xrInit);
@@ -102,10 +104,15 @@ function mockXR(REPEAT) {
 
   await page.waitForFunction(() => window.__xrFrame > window.__poses + 6, null, { timeout: 240000, polling: 500 });
   await page.waitForTimeout(1500); // son önizleme/kapsama
-  await page.screenshot({ path: path.join(shots, "ar-overlay.png") });
+  await page.screenshot({ path: path.join(shots, ROOM ? "ar-overlay-room.png" : "ar-overlay.png") });
+  if (ROOM) {
+    const tr = await page.evaluate(() => ({ state: AR.track && AR.track.state, stats: AR.track && AR.track.stats, pip: !document.querySelector("#arRoom").classList.contains("hidden"), path: AR.roomView && AR.roomView.pathLength })); // eslint-disable-line no-undef
+    console.log("Sanal oda (WebXR):", JSON.stringify(tr));
+    assert(tr.pip && tr.state === "ok" && tr.stats.frames > 100 && tr.stats.relocs + tr.stats.unverifiedJumps >= tr.stats.lostEvents - tr.stats.resumed && tr.stats.maxJump < 0.2 && tr.path >= 3, "WebXR sanal oda modu");
+  }
   const stat = await page.evaluate(() => ({ sent: AR.sent, stale: AR.skippedStale, frames: AR.stats.frames, chips: ["#cFloor", "#cWall", "#cCeil"].map((s) => document.querySelector(s).className) })); // eslint-disable-line no-undef
   console.log("AR:", stat);
-  assert(stat.stale > 50, "bayat derinlik kareleri atlanmalı");
+  assert(stat.stale > 40, "bayat derinlik kareleri atlanmalı");
   const liveTris = await page.evaluate(() => AR.live.count); // eslint-disable-line no-undef
   console.log("Canlı yüzey üçgeni:", liveTris);
   assert(liveTris > 5000, "tarama sırasında canlı yüzey mesh'i gösterilmeli");

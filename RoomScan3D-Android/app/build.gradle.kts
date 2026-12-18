@@ -10,8 +10,8 @@ android {
         applicationId = "com.roomscan3d"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "7.0"
+        versionCode = 8
+        versionName = "8.0"
     }
     signingConfigs {
         // Sabit (paylaşılan) hata ayıklama anahtarı: yeni sürüm eskisinin üstüne kurulabilsin. Gizli değildir.
@@ -37,7 +37,7 @@ android {
 
 // Web uygulaması (tarayıcı sürümüyle aynı dosyalar) APK'ya kopyalanır: tek kaynak ../RoomScan3D
 val copyWeb by tasks.registering(Copy::class) {
-    from(rootProject.file("../RoomScan3D")) { include("index.html", "scan-core.js", "tsdf-worker.js") }
+    from(rootProject.file("../RoomScan3D")) { include("index.html", "live.html", "scan-core.js", "tsdf-worker.js", "room-view.js") }
     into(layout.buildDirectory.dir("generated/webassets/www"))
 }
 tasks.named("preBuild") { dependsOn(copyWeb) }

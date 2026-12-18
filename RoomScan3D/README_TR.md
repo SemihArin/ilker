@@ -114,6 +114,46 @@ ve makro lens yetenek ekranında görünür ama taramaya katılmaz.
 Kurulum: APK'yı telefona kopyalayıp aç ("bilinmeyen kaynaklar" izni gerekir). Play Store'dan
 **Google Play Services for AR** kurulu olmalı. Redmi Note 12 Pro, ARCore Depth API listesinde yer alıyor.
 
+## Sanal oda modu (v8)
+
+Ana ekrandaki **"Sanal oda modu"** düğmesiyle açılır (yerel uygulamada ve WebXR'da). Normal taramada telefonun konumu
+tamamen ARCore'a bırakılır; ARCore yanılırsa (kayma, ani sıçrama, takibin kaybolup başka yerde yeniden başlaması)
+aynı duvar ikinci kez ve yanlış yere işlenir. Sanal oda modunda taranan oda **kalıcı bir modeldir** ve telefon bu
+modelin içinde ayrıca takip edilir: her kare, ARCore'un konumuyla modele işlenmeden önce o modele hizalanır.
+
+- **Kalıcı oda + sanal telefon:** ekranın altında taranmış odanın canlı maketi ve içinde telefonun konumu, bakış
+  yönü ve yürüdüğün yol görünür (Arkadan / Üstten görünüm, parmakla döndürülebilir). Yeşil: takipte, sarı: farkı
+  inceleniyor, kırmızı: telefon odada bulunamadı. Kamera görüntüsündeki noktalar da artık silinmez; her 5 cm'lik
+  hücrede en güvenilir nokta kalır.
+- **Ufak sapmalar yok sayılır:** hizalama farkı bir ölü bölgenin (en az 4 cm / 2°, ayrıca hizalamanın kendi
+  gürültüsünün 1,5 katı) altındaysa hiçbir şey değiştirilmez. Daha büyük bir fark ancak ardışık karelerde ve en az
+  0,8 sn boyunca tutarlıysa, adayların ortalamasıyla düzeltilir; tek karelik gürültü kalıcı olmaz.
+- **ARCore sıçramaları:** telefonun fiziksel olarak imkânsız hızla yer değiştirdiği karede yeni konum modelle
+  karşılaştırılır. Model onu doğruluyorsa ya da 1,2 sn boyunca hiçbir kare modelle çelişmiyorsa ARCore'a güvenilir.
+  Çelişiyorsa (görülen duvar modelde başka yerde, ya da kamera bilinen bir duvarın arkasından bakıyor) kareler
+  bekletilir ve telefon odada yeniden aranır: önce son konumun çevresinde, sonra tüm odada (duvarların üstten
+  haritasında 2B arama + 3B hizalama). Bulununca bekletilen kareler doğru konumla geri işlenir. Simetrik bir odada
+  iki konum eşit derecede uyuyorsa hiçbiri seçilmez.
+- **Daha yoğun algılama:** yerel uygulamada ARCore'un yoğun (doldurulmuş) derinliği ham derinliğin boşluklarını
+  doldurur; ham ve güvenilir pikseller her zaman önceliklidir.
+- **"Yeni bölge olarak devam":** telefon uzun süre bulunamazsa (ör. modelde hiç olmayan bir yere geçildiyse)
+  bu düğmeyle o andan itibaren ARCore'un konumu kabul edilir.
+
+**Doğrulama** (`test/tracker.test.js`, `tools/tum_eval.js TRACK=1`):
+
+| Senaryo | Takipsiz | Sanal oda |
+|---|---|---|
+| Sentetik, ARCore 96 cm / 9° sıçrıyor: yüzey hatası %90 | 1283 mm | 7,6 mm |
+| Sentetik, telefon 5,4 m / 100° "kaçırılıyor": yüzey hatası %90 | 902 mm | 8,8 mm |
+| Sentetik, yavaş kayma (12 cm + 2,5°): yüzey hatası %90 | 212 mm | 125 mm |
+| Gerçek Kinect kaydı (TUM fr1/room), sıçrama yok | p90 40 mm | p90 40 mm, 0 düzeltme (zarar yok) |
+| Gerçek kayıt, 40 cm / 12° sıçrama: kapsama / konum hatası | 0,82 / — | 0,977 / 1,4 cm |
+| Gerçek kayıt, 1,2 m / 60° sıçrama: konum hatası | 103 cm | 1,2 cm |
+
+**Sınırlar:** modelde hiç görülmemiş bir yerde biriken kayma, ancak bilinen bir yer yeniden görüldüğünde
+düzeltilebilir (yavaş kayma satırı bu yüzden yalnızca kısmen iyileşiyor). Telefonun yeniden bulunması için
+haritalanmış duvarların görünmesi gerekir. Gerçek bir telefonda henüz denenmedi.
+
 ## Gereksinimler (tarayıcı sürümü)
 
 - **ARCore Depth API destekli** Android telefon ([liste](https://developers.google.com/ar/devices)).
@@ -182,14 +222,17 @@ node server.js        # → https://TELEFON_IP:8080
 ## Dosyalar
 
 - `index.html`: arayüz, WebXR döngüsü, mesh görüntüleyici
-- `tsdf-worker.js`: TSDF füzyonu, mesh çıkarımı, anahtar kareler ve splat üretimi (Web Worker)
+- `room-view.js`, `live.html`: sanal oda modunun canlı maketi (WebXR'da ve yerel uygulamanın küçük penceresinde)
+- `tsdf-worker.js`: sanal oda takibi (`RoomTracker`), TSDF füzyonu, mesh çıkarımı, anahtar kareler ve splat üretimi (Web Worker)
 - `scan-core.js`: TSDF, Surface Nets, oda analizi, temiz model, splatlar, PLY/OBJ/SVG/DXF/3DGS/COLMAP/ZIP (tarayıcı, Worker ve Node'da ortak)
 - `server.js`: bağımlılıksız sunucu (`/api/scan`, `/api/scans`, `/api/capture`, isteğe bağlı HTTPS)
-- `test/`: sentetik sahne, çekirdek, splat, tarayıcı, yerel kayıt (`native.test.js`) ve yerel uygulama arayüzü (`native-browser.test.js`) testleri
+- `test/`: sentetik sahne, çekirdek, splat, tarayıcı, yerel kayıt (`native.test.js`) ve yerel uygulama arayüzü (`native-browser.test.js`), sanal oda takibi (`tracker.test.js`) ve canlı pencere (`room-browser.test.js`) testleri
 - `tools/`: gerçek veri (TUM RGB-D) dönüştürücü, mesh doğrulaması (`tum_eval.js`), splat yeni görüş testi (`tum_splat.js`)
 
 ## Kaynaklar
 
+- SDF'ye doğrudan hizalama ile kamera takibi (Bylow ve ark. 2013): https://www.roboticsproceedings.org/rss09/p35.pdf
+- Korelasyonlu tarama eşleme, yeniden konumlama (Cartographer, Hess ve ark. 2016): https://research.google/pubs/real-time-loop-closure-in-2d-lidar-slam/
 - WebXR Depth Sensing: https://immersive-web.github.io/depth-sensing/
 - ARCore Raw Depth: https://developers.google.com/ar/develop/java/depth/raw-depth
 - Chisel, mobilde TSDF: https://personalrobotics.cs.washington.edu/publications/dryanovski2017chisel.pdf

@@ -43,13 +43,16 @@ function makeNativeRecording(opts = {}) {
     return img;
   }
   const parts = [], keys = [];
+  // Gerçekçi zaman: 0,1 sn arayla, duraklar arası 4 sn yürüme. opts.err(k): ARCore poz hatası (dünya dönüşümü, ör. sıçrama)
+  let tt = 0;
   poses.forEach((pose, k) => {
-    const { M, depth, conf } = record(pose);
+    tt += k && k % 60 === 0 ? 4 : 0.1;
+    const rec = record(pose), { depth, conf } = rec, M = opts.err ? C.mul4(opts.err(k), rec.M) : rec.M;
     const CW = W / 2, CH = H / 2, rgb = new Uint8Array(CW * CH * 3);
     const center = centerDepth(depth, conf), settled = rng() < 0.7;
     const focusD = isFinite(center) ? ((1 / center - Bc) / A) * (1 + (rng() - 0.5) * 0.03) : 0.5;
     const buf = new ArrayBuffer(128 + W * H * 3 + CW * CH * 3), dv = new DataView(buf);
-    dv.setInt32(0, 0x52533346, true); dv.setInt32(4, 128, true); dv.setFloat64(8, k / 10, true);
+    dv.setInt32(0, 0x52533346, true); dv.setInt32(4, 128, true); dv.setFloat64(8, tt, true);
     for (let i = 0; i < 16; i++) dv.setFloat32(16 + i * 4, M[i], true);
     [W, H].forEach((v, i) => dv.setInt32(80 + i * 4, v, true)); [fx, fy, cx, cy].forEach((v, i) => dv.setFloat32(88 + i * 4, v, true));
     dv.setInt32(104, CW, true); dv.setInt32(108, CH, true);

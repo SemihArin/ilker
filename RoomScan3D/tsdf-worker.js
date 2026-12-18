@@ -3,7 +3,7 @@
 // birleştirilmiş yüzeye ışın izlenerek renkli splatlar (fotogerçekçi model) üretilir.
 /* global ScanCore */
 importScripts("scan-core.js");
-let vol = null;
+let vol = null, tracker = null;
 const keys = []; // {depth, W, H, T, Tinv, P, M, CW, CH, sharp, blob | rgba}
 const canJPEG = typeof OffscreenCanvas !== "undefined" && typeof createImageBitmap !== "undefined";
 
@@ -43,23 +43,38 @@ async function buildSplats() {
   self.postMessage({ type: "splats", splats: sp, keys: out, ms: performance.now() - t0 }, [sp.pos.buffer, sp.nor.buffer, sp.col.buffer].concat(sp.rad ? [sp.rad.buffer] : []));
 }
 
+async function storeKey(f) {
+  const kq = f.key, k = { depth: f.depth, conf: f.conf || null, W: f.W, H: f.H, T: f.T, Tinv: f.Tinv, P: f.P, M: f.M, CW: kq.CW, CH: kq.CH, Pc: kq.Pc || null };
+  if (kq.blob) { k.blob = kq.blob; k.sharp = kq.sharp || 1; } // yerel uygulama: tam çözünürlüklü JPEG ve keskinlik hazır gelir
+  else { k.sharp = ScanCore.sharpness(kq.rgba, kq.CW, kq.CH); await encodeKey(k, kq.rgba); }
+  keys.push(k);
+}
+
 let queue = Promise.resolve();
 self.onmessage = (e) => { queue = queue.then(() => handle(e.data)); };
 async function handle(m) {
   try {
     if (m.type === "init") {
       vol = new ScanCore.TSDFVolume(m.opts);
+      // Sanal oda modu: her kare önce o ana kadarki odaya hizalanır (ScanCore.RoomTracker)
+      tracker = m.opts && m.opts.track ? ScanCore.RoomTracker(vol) : null;
       self.postMessage({ type: "ready", jpeg: canJPEG });
+    } else if (m.type === "resume") {
+      if (tracker) tracker.resume();
     } else if (m.type === "frame") {
       const t0 = performance.now();
-      const f = m.frame, r = vol.integrate(f);
-      self.postMessage({ type: "integrated", ms: performance.now() - t0, blocks: vol.blockCount, mem: vol.memoryMB, frames: vol.frames, touched: r.blocks, keys: keys.length + (f.key ? 1 : 0) });
-      if (f.key) {
-        const kq = f.key, k = { depth: f.depth, conf: f.conf || null, W: f.W, H: f.H, T: f.T, Tinv: f.Tinv, P: f.P, M: f.M, CW: kq.CW, CH: kq.CH, Pc: kq.Pc || null };
-        if (kq.blob) { k.blob = kq.blob; k.sharp = kq.sharp || 1; } // yerel uygulama: tam çözünürlüklü JPEG ve keskinlik hazır gelir
-        else { k.sharp = ScanCore.sharpness(kq.rgba, kq.CW, kq.CH); await encodeKey(k, kq.rgba); }
-        keys.push(k);
-      }
+      const f = m.frame;
+      let track = null, r = { blocks: 0 };
+      if (tracker) {
+        const res = tracker.process(f);
+        // telefon yeniden bulununca bekletilen kareler bulunan konumla işlenir
+        if (res.replay) for (const h of res.replay) { const hf = Object.assign({}, h.frame, { M: h.M, Minv: null }); vol.integrate(hf); if (hf.key) await storeKey(hf); }
+        track = { state: res.state, integrate: res.integrate, event: res.event, jump: res.jump || null, replayed: res.replay ? res.replay.length : 0, M: res.M, raw: f.M, stats: Object.assign({}, tracker.stats), lost: tracker.lostFrames };
+        if (res.integrate) { f.M = res.M; f.Minv = null; }
+        if (res.integrate) r = vol.integrate(f);
+      } else r = vol.integrate(f);
+      self.postMessage({ type: "integrated", ms: performance.now() - t0, blocks: vol.blockCount, mem: vol.memoryMB, frames: vol.frames, touched: r.blocks, keys: keys.length + (f.key && (!track || track.integrate) ? 1 : 0), track });
+      if (f.key && (!track || track.integrate)) await storeKey(f);
     } else if (m.type === "preview") {
       const t0 = performance.now();
       const mesh = vol.previewMesh();

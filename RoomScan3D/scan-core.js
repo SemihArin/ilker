@@ -1901,11 +1901,419 @@
       dRange: [Math.min(...ok.map((s) => s.centerDepth)), Math.max(...ok.map((s) => s.centerDepth))] });
   }
 
+  /* ================================================================
+     Sanal oda takibi (RoomTracker)
+     Telefonun pozu ARCore'dan gelir ama ARCore zamanla kayar, takibi kaybedip kendini yeniden
+     konumlandırınca da dünya koordinatı sıçrayabilir. O zaman aynı duvar iki kez (kayık) işlenir.
+     Bu takipçi her kareyi o ana kadar kurulan sanal odaya (TSDF) hizalar:
+      - Yerçekimi ARCore'da güvenilir olduğundan düzeltme yalnızca 4 serbestlik: x, y, z kayması ve
+        dikey eksen etrafında dönüş (sapma). Eğilme/yuvarlanma hatası modele bulaşmaz.
+      - Küçük sapmalar (ölü bölge: en az 4 cm / 2°, hizalama gürültüsü büyükse daha geniş) yok sayılır.
+      - Büyük fark iki karede tutarlı çıkarsa düzeltme uygulanır; doğrulanana kadar kare işlenmez.
+      - Model kareyle çelişiyor ve yerel hizalama başarısızsa "kayıp": kareler işlenmez, duvar haritasında
+        2B ilinti araması ile telefon odada yeniden bulunur (Cartographer'ın ilinti eşlemesi gibi).
+     Hizalama, SDF'in kendisine (nokta → yüzey mesafesi) Gauss-Newton ile yapılır (Bylow ve ark. 2013).
+     ================================================================ */
+  function RoomTracker(vol, opts = {}) {
+    const o = Object.assign({ deadT: 0.04, deadR: 2 * Math.PI / 180, maxPts: 600, minW: 0.5, warmup: 20, confirm: 3,
+      lostAfter: 4, relocEvery: 0.6, goodInl: 0.62, badInl: 0.45, newArea: 0.25, minConf: 40, giveUp: Infinity, persist: 0.8 }, opts);
+    let C = { yaw: 0, t: [0, 0, 0] };
+    let state = "init", bad = 0, pending = null, lastReloc = -1e9, lostFrames = 0, map = null, mapFrames = -1, prev = null, lostBuf = [], heldFrames = [], noiseT = [], noiseR = [], badSince = null, now = 0, suspect = false, lostT0 = 0;
+    const stats = { arJumps: 0, verifiedJumps: 0, unverifiedJumps: 0, replayed: 0, frames: 0, integrated: 0, held: 0, corrections: 0, relocs: 0, ignored: 0, maxJump: 0, maxTurn: 0, lostEvents: 0, resumed: 0 };
+    const tr = vol.trunc, vs = vol.voxel, g = [0, 0, 0];
+    const applyC = (c, x, y, z, out) => { const co = Math.cos(c.yaw), si = Math.sin(c.yaw); out[0] = co * x + si * z + c.t[0]; out[1] = y + c.t[1]; out[2] = -si * x + co * z + c.t[2]; return out; };
+    const cmat = (c) => { const co = Math.cos(c.yaw), si = Math.sin(c.yaw); return new Float32Array([co, 0, -si, 0, 0, 1, 0, 0, si, 0, co, 0, c.t[0], c.t[1], c.t[2], 1]); };
+    const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+
+    // Derinlik görüntüsünden eşit dağılımlı örnek noktalar (ARCore dünyasında) + yüzey normali
+    function sample(f) {
+      const { depth, W, H, Tinv, P, M } = f, conf = f.conf || null;
+      const step = Math.max(2, Math.round(Math.sqrt((W * H) / (o.maxPts * 1.6))));
+      const pc = [0, 0, 0], pw = [0, 0, 0], tmp = [0, 0, 0];
+      const pts = [], dep = [], nor = [];
+      const ok = (i) => depth[i] > vol.minDepth && depth[i] < vol.maxDepth && (!conf || conf[i] >= o.minConf);
+      const world = (r, c, out) => {
+        const u = (c + 0.5) / W, v = (r + 0.5) / H;
+        const nx = Tinv[0] * u + Tinv[4] * v + Tinv[12], ny = Tinv[1] * u + Tinv[5] * v + Tinv[13];
+        unprojectToView(P, nx, ny, depth[r * W + c], pc); return transformPoint(M, pc, out);
+      };
+      const a = [0, 0, 0], b = [0, 0, 0];
+      for (let r = step >> 1; r + 2 < H; r += step) for (let c = step >> 1; c + 2 < W; c += step) {
+        const i = r * W + c; if (!ok(i)) continue;
+        const d = depth[i];
+        if (!ok(i + 2) || !ok(i + 2 * W) || Math.abs(depth[i + 2] - d) > 0.05 + 0.03 * d || Math.abs(depth[i + 2 * W] - d) > 0.05 + 0.03 * d) continue; // kenar
+        world(r, c, pw); world(r, c + 2, a); world(r + 2, c, b);
+        const ux = a[0] - pw[0], uy = a[1] - pw[1], uz = a[2] - pw[2], wx = b[0] - pw[0], wy = b[1] - pw[1], wz = b[2] - pw[2];
+        let nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx; const l = Math.hypot(nx, ny, nz) || 1;
+        pts.push(pw[0], pw[1], pw[2]); dep.push(d); nor.push(nx / l, ny / l, nz / l);
+      }
+      void tmp;
+      return { pts: Float64Array.from(pts), dep: Float32Array.from(dep), nor: Float32Array.from(nor), n: dep.length, cam: [M[12], M[13], M[14]] };
+    }
+    // Kare–model uyumu. Bilinen bölgeye düşen noktalar (kf) ve onların yüzeye yakın olanları (inl).
+    // Modelin bilmediği yere düşen bir nokta, kameradan ona giden ışın BİLİNEN bir yüzeyi deliyorsa çelişkidir
+    // ("duvarın arkasını görüyor"): kayık/sıçramış poz böyle anlaşılır, yeni bölge sanılmaz.
+    function quality(c, S) {
+      const occlTest = !S.merged;
+      let known = 0, inl = 0, ss = 0, occl = 0, kw = 0, iw = 0; const q = [0, 0, 0], cam = applyC(c, S.cam[0], S.cam[1], S.cam[2], [0, 0, 0]), res = [];
+      for (let k = 0; k < S.n; k++) {
+        applyC(c, S.pts[k * 3], S.pts[k * 3 + 1], S.pts[k * 3 + 2], q);
+        const s = vol.sdfAt(q[0], q[1], q[2], null, o.minW);
+        if (s !== s) {
+          if (!occlTest || (k & 1)) continue; // ışın denetimi her iki noktada bir (maliyet)
+          const dx = q[0] - cam[0], dy = q[1] - cam[1], dz = q[2] - cam[2], L = Math.hypot(dx, dy, dz), st = tr * 0.7;
+          let prev = NaN, hit = false;
+          for (let u = 0.15; u < L - tr; u += st) {
+            const v = vol.sdfAt(cam[0] + (dx * u) / L, cam[1] + (dy * u) / L, cam[2] + (dz * u) / L, null, o.minW);
+            if (v === v && v < -0.2 * tr && (prev !== prev || prev > 0)) { hit = true; break; }
+            if (v === v) prev = v;
+          }
+          if (hit) { known += 2; occl += 2; res.push(tr, tr); }
+          continue;
+        }
+        known++; const tau = 0.02 + 0.015 * S.dep[k], a = Math.min(tr, Math.abs(s)); res.push(a);
+        const wall = Math.abs(S.nor[k * 3 + 1]) < 0.5; if (wall) kw++;
+        if (a < tau) { inl++; ss += s * s; if (wall) iw++; }
+      }
+      res.sort((x, y) => x - y);
+      return { n: S.n, known, occl, kf: S.n ? Math.min(1, known / S.n) : 0, inl: known ? inl / known : 0, rms: inl ? Math.sqrt(ss / inl) : NaN, med: res.length ? res[res.length >> 1] : NaN,
+        wallKnown: kw, wallInl: kw ? iw / kw : 0 };
+    }
+    // 4×4 simetrik özdeğer (Jacobi)
+    function eig4(A) {
+      const a = A.slice(), V = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      for (let sweep = 0; sweep < 30; sweep++) {
+        let off = 0; for (let p = 0; p < 4; p++) for (let q = p + 1; q < 4; q++) off += a[p * 4 + q] ** 2;
+        if (off < 1e-18) break;
+        for (let p = 0; p < 4; p++) for (let q = p + 1; q < 4; q++) {
+          const apq = a[p * 4 + q]; if (Math.abs(apq) < 1e-15) continue;
+          const th = (a[q * 4 + q] - a[p * 4 + p]) / (2 * apq), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), s = t * c;
+          for (let k = 0; k < 4; k++) { const akp = a[k * 4 + p], akq = a[k * 4 + q]; a[k * 4 + p] = c * akp - s * akq; a[k * 4 + q] = s * akp + c * akq; }
+          for (let k = 0; k < 4; k++) { const apk = a[p * 4 + k], aqk = a[q * 4 + k]; a[p * 4 + k] = c * apk - s * aqk; a[q * 4 + k] = s * apk + c * aqk; }
+          for (let k = 0; k < 4; k++) { const vkp = V[k * 4 + p], vkq = V[k * 4 + q]; V[k * 4 + p] = c * vkp - s * vkq; V[k * 4 + q] = s * vkp + c * vkq; }
+        }
+      }
+      return { val: [a[0], a[5], a[10], a[15]], vec: V }; // sütun k = özvektör k
+    }
+    // SDF'e Gauss-Newton hizalama (4 serbestlik). Gözlenemeyen yönler (ör. yalnız zemin görünüyorsa yatay kayma) güncellenmez.
+    function icp(c0, S, iters = 10) {
+      const c = { yaw: c0.yaw, t: c0.t.slice() }, q = [0, 0, 0];
+      let piv = [0, 0, 0];
+      { let n = 0; for (let k = 0; k < S.n; k += 3) { applyC(c, S.pts[k * 3], S.pts[k * 3 + 1], S.pts[k * 3 + 2], q); piv[0] += q[0]; piv[1] += q[1]; piv[2] += q[2]; n++; } if (n) piv = piv.map((v) => v / n); }
+      let rank = 0, used = 0;
+      const gs = tr / vs;
+      for (let it = 0; it < iters; it++) {
+        const Hm = new Float64Array(16), bv = new Float64Array(4); let sw = 0; used = 0;
+        for (let k = 0; k < S.n; k++) {
+          applyC(c, S.pts[k * 3], S.pts[k * 3 + 1], S.pts[k * 3 + 2], q);
+          const s = vol.sdfAt(q[0], q[1], q[2], g, o.minW); if (s !== s || Math.abs(s) > 0.8 * tr) continue;
+          const gx = g[0] * gs, gy = g[1] * gs, gz = g[2] * gs, gl = Math.hypot(gx, gy, gz); if (gl < 0.3 || gl > 3) continue;
+          const J = [gx, gy, gz, gx * (q[2] - piv[2]) - gz * (q[0] - piv[0])];
+          const hub = 0.015, w = Math.abs(s) < hub ? 1 : hub / Math.abs(s);
+          for (let i = 0; i < 4; i++) { bv[i] += w * J[i] * s; for (let j = 0; j < 4; j++) Hm[i * 4 + j] += w * J[i] * J[j]; }
+          sw += w; used++;
+        }
+        if (used < 40) return { c, ok: false, rank: 0, used };
+        for (let i = 0; i < 16; i++) Hm[i] /= sw; for (let i = 0; i < 4; i++) bv[i] /= sw;
+        const { val, vec } = eig4(Array.from(Hm)), lmax = Math.max(...val);
+        const dx = [0, 0, 0, 0]; rank = 0;
+        for (let e = 0; e < 4; e++) {
+          if (val[e] < Math.max(0.03, 0.02 * lmax)) continue; rank++;
+          let p = 0; for (let i = 0; i < 4; i++) p += vec[i * 4 + e] * bv[i];
+          for (let i = 0; i < 4; i++) dx[i] -= (p / val[e]) * vec[i * 4 + e];
+        }
+        const dth = Math.max(-0.1, Math.min(0.1, dx[3])), co = Math.cos(dth), si = Math.sin(dth);
+        const rx = c.t[0] - piv[0], rz = c.t[2] - piv[2];
+        c.t[0] = co * rx + si * rz + piv[0] + dx[0]; c.t[1] += dx[1]; c.t[2] = -si * rx + co * rz + piv[2] + dx[2]; c.yaw = wrap(c.yaw + dth);
+        if (Math.hypot(dx[0], dx[1], dx[2]) < 2e-4 && Math.abs(dth) < 2e-4) break;
+      }
+      return { c, ok: rank > 0, rank, used };
+    }
+    const delta = (a, b, cam) => { const p = applyC(a, cam[0], cam[1], cam[2], [0, 0, 0]), q = applyC(b, cam[0], cam[1], cam[2], [0, 0, 0]); return { t: Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]), r: Math.abs(wrap(a.yaw - b.yaw)) }; };
+
+    // ---- 2B duvar haritası ve ilinti araması (yeniden konumlanma) ----
+    // Harita: dik yüzeylerin (duvar, dolap yanı) üstten izdüşümü → uzaklık dönüşümü; modelin "boş" gördüğü sütunlar ceza.
+    // Dağınık odada alçak mobilya her yeri doldurur: zeminden 1,3 m yukarısı (duvar, raf, pencere) ayrı bir bant olarak da tutulur.
+    function buildMaps() {
+      const res = 0.05, tAt = (ix, iy, iz) => { const b = vol._block(Math.floor(ix / 8), Math.floor(iy / 8), Math.floor(iz / 8), false); if (!b) return NaN; const i = ((iz & 7) * 8 + (iy & 7)) * 8 + (ix & 7); return b.w[i] > 0 ? b.t[i] : NaN; };
+      const wall = [], free = [], ups = [];
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      for (const b of vol.blocks.values()) for (let i = 0; i < 512; i++) {
+        if (!(b.w[i] >= o.minW)) continue;
+        const x = b.bx * 8 + (i & 7), y = b.by * 8 + ((i >> 3) & 7), z = b.bz * 8 + (i >> 6), X = (x + 0.5) * vs, Y = (y + 0.5) * vs, Z = (z + 0.5) * vs;
+        if (b.t[i] > 0.95) { free.push(X, Y, Z); continue; }
+        if (Math.abs(b.t[i]) >= 0.4) continue;
+        const gx = tAt(x + 1, y, z) - tAt(x - 1, y, z), gy = tAt(x, y + 1, z) - tAt(x, y - 1, z), gz = tAt(x, y, z + 1) - tAt(x, y, z - 1);
+        const l = Math.hypot(gx, gy, gz); if (!(l > 0)) continue;
+        if (gy / l > 0.8) ups.push(Y);
+        if (Math.abs(gy) / l > 0.5) continue;
+        wall.push(X, Y, Z);
+        if (X < x0) x0 = X; if (X > x1) x1 = X; if (Z < z0) z0 = Z; if (Z > z1) z1 = Z;
+      }
+      if (wall.length < 600) return null;
+      ups.sort((p, q) => p - q);
+      const floor = ups.length > 50 ? ups[Math.floor(ups.length * 0.1)] : Math.min(...wall.filter((_, k) => k % 3 === 1));
+      x0 -= 0.6; z0 -= 0.6; x1 += 0.6; z1 += 0.6;
+      const nx = Math.ceil((x1 - x0) / res), nz = Math.ceil((z1 - z0) / res);
+      const make = (yMin) => {
+        const D = new Float32Array(nx * nz).fill(1e9), occ = new Uint16Array(nx * nz), fr = new Uint16Array(nx * nz);
+        let nw = 0;
+        for (let k = 0; k < wall.length; k += 3) { if (wall[k + 1] < yMin) continue; const c = Math.floor((wall[k + 2] - z0) / res) * nx + Math.floor((wall[k] - x0) / res); D[c] = 0; occ[c]++; nw++; }
+        if (nw < 150) return null;
+        for (let k = 0; k < free.length; k += 3) {
+          if (free[k + 1] < yMin || free[k + 1] > floor + 2.2) continue;
+          const cx = Math.floor((free[k] - x0) / res), cz = Math.floor((free[k + 2] - z0) / res);
+          if (cx >= 0 && cz >= 0 && cx < nx && cz < nz) fr[cz * nx + cx]++;
+        }
+        const R2 = Math.SQRT2;
+        for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) { const i = z * nx + x; let d = D[i];
+          if (x > 0) d = Math.min(d, D[i - 1] + 1); if (z > 0) { d = Math.min(d, D[i - nx] + 1); if (x > 0) d = Math.min(d, D[i - nx - 1] + R2); if (x + 1 < nx) d = Math.min(d, D[i - nx + 1] + R2); } D[i] = d; }
+        for (let z = nz - 1; z >= 0; z--) for (let x = nx - 1; x >= 0; x--) { const i = z * nx + x; let d = D[i];
+          if (x + 1 < nx) d = Math.min(d, D[i + 1] + 1); if (z + 1 < nz) { d = Math.min(d, D[i + nx] + 1); if (x + 1 < nx) d = Math.min(d, D[i + nx + 1] + R2); if (x > 0) d = Math.min(d, D[i + nx - 1] + R2); } D[i] = d; }
+        // puan: yüzeye yakınlık (10 cm'de sıfır) − boş görülmüş sütun cezası
+        const Sm = new Float32Array(nx * nz), Lp = new Float32Array(nx * nz);
+        for (let i = 0; i < Sm.length; i++) { const v = Math.max(0, 1 - (D[i] * res) / 0.1); Lp[i] = v; Sm[i] = v - (fr[i] >= 3 && !occ[i] ? 0.7 : 0); }
+        // kaba harita (20 cm): kendisi ve 8 komşusundaki ince hücrelerin en büyüğü (yuvarlama payı: gevşek üst sınır)
+        const f = 4, lnx = Math.ceil(nx / f), lnz = Math.ceil(nz / f), L0 = new Float32Array(lnx * lnz), L = new Float32Array(lnx * lnz);
+        for (let z = 0; z < nz; z++) for (let x = 0; x < nx; x++) { const v = Lp[z * nx + x], j = Math.floor(z / f) * lnx + Math.floor(x / f); if (v > L0[j]) L0[j] = v; }
+        for (let Z = 0; Z < lnz; Z++) for (let X = 0; X < lnx; X++) {
+          let m = 0; for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) { const a = X + dx, b = Z + dz; if (a >= 0 && b >= 0 && a < lnx && b < lnz && L0[b * lnx + a] > m) m = L0[b * lnx + a]; }
+          L[Z * lnx + X] = m;
+        }
+        return { res, x0, z0, nx, nz, S: Sm, lres: res * f, lnx, lnz, L, yMin };
+      };
+      return { floor, all: make(-Infinity), high: make(floor + 1.3) };
+    }
+    // Karenin dik yüzey noktaları (x, z) — ARCore dünyasında; 10 cm ızgarada seyreltilmiş. yMin: model yüksekliği (ty ile)
+    function wallPoints(S, yMin = -Infinity, ty = 0) {
+      const seen = new Set(), xs = [], zs = [];
+      for (let k = 0; k < S.n; k++) {
+        if (Math.abs(S.nor[k * 3 + 1]) > 0.5 || S.pts[k * 3 + 1] + ty < yMin) continue;
+        const x = S.pts[k * 3], z = S.pts[k * 3 + 2], key = Math.round(x * 10) * 100003 + Math.round(z * 10);
+        if (seen.has(key)) continue; seen.add(key); xs.push(x); zs.push(z);
+      }
+      return { xs, zs, n: xs.length };
+    }
+    // Aday (sapma φ, kare ağırlık merkezinin haritadaki yeri) → düzeltme
+    const fromCand = (phi, px, pz, cx, cz, ty) => { const co = Math.cos(phi), si = Math.sin(phi); return { yaw: wrap(phi), t: [px - (co * cx + si * cz), ty, pz - (-si * cx + co * cz)] }; };
+    function search2D(wp, around, m) {
+      const n = wp.n; if (!m || n < 40) return [];
+      let cx = 0, cz = 0; for (let k = 0; k < n; k++) { cx += wp.xs[k]; cz += wp.zs[k]; } cx /= n; cz /= n;
+      const ty = (around || C).t[1];
+      // arama aralığı: çevre (yerel) ya da tüm harita (küresel)
+      let yaws = [], pos;
+      if (around) {
+        const y0 = around.yaw; for (let d = -20; d <= 20; d += 2) yaws.push(y0 + (d * Math.PI) / 180);
+        const p = applyC(around, cx, 0, cz, [0, 0, 0]);
+        pos = { x0: p[0] - 1.2, x1: p[0] + 1.2, z0: p[2] - 1.2, z1: p[2] + 1.2 };
+      } else {
+        for (let d = 0; d < 360; d += 3) yaws.push((d * Math.PI) / 180);
+        pos = { x0: m.x0, x1: m.x0 + m.nx * m.res, z0: m.z0, z1: m.z0 + m.nz * m.res };
+      }
+      const cand = [];
+      const lx0 = Math.max(0, Math.floor((pos.x0 - m.x0) / m.lres)), lx1 = Math.min(m.lnx - 1, Math.floor((pos.x1 - m.x0) / m.lres));
+      const lz0 = Math.max(0, Math.floor((pos.z0 - m.z0) / m.lres)), lz1 = Math.min(m.lnz - 1, Math.floor((pos.z1 - m.z0) / m.lres));
+      const ox = new Int32Array(n), oz = new Int32Array(n);
+      for (const phi of yaws) {
+        const co = Math.cos(phi), si = Math.sin(phi);
+        for (let k = 0; k < n; k++) { const dx = wp.xs[k] - cx, dz = wp.zs[k] - cz; ox[k] = Math.round((co * dx + si * dz) / m.lres); oz[k] = Math.round((-si * dx + co * dz) / m.lres); }
+        for (let Z = lz0; Z <= lz1; Z++) for (let X = lx0; X <= lx1; X++) {
+          let s = 0;
+          for (let k = 0; k < n; k++) { const x = X + ox[k], z = Z + oz[k]; if (x >= 0 && z >= 0 && x < m.lnx && z < m.lnz) s += m.L[z * m.lnx + x]; }
+          s /= n; if (s > 0.5) cand.push([s, phi, m.x0 + (X + 0.5) * m.lres, m.z0 + (Z + 0.5) * m.lres]);
+        }
+      }
+      cand.sort((a, b) => b[0] - a[0]);
+      // en iyi adaylar (birbirinden ayrık), sonra ince ızgarada (5 cm, 1°) iyileştirme
+      const top = [];
+      for (const c of cand) { if (top.length >= (around ? 40 : 150)) break; if (top.every((t) => Math.hypot(t[2] - c[2], t[3] - c[3]) > 0.3 || Math.abs(wrap(t[1] - c[1])) > 0.12)) top.push(c); }
+      const fine = (phi0, x0, z0) => {
+        let best = [-1];
+        for (let dp = -4; dp <= 4; dp++) {
+          const phi = phi0 + (dp * Math.PI) / 180, co = Math.cos(phi), si = Math.sin(phi);
+          for (let k = 0; k < n; k++) { const dx = wp.xs[k] - cx, dz = wp.zs[k] - cz; ox[k] = Math.round((co * dx + si * dz) / m.res); oz[k] = Math.round((-si * dx + co * dz) / m.res); }
+          const X0 = Math.round((x0 - m.x0) / m.res), Z0 = Math.round((z0 - m.z0) / m.res);
+          for (let dz = -5; dz <= 5; dz++) for (let dx = -5; dx <= 5; dx++) {
+            let s = 0;
+            for (let k = 0; k < n; k++) { const x = X0 + dx + ox[k], z = Z0 + dz + oz[k]; if (x >= 0 && z >= 0 && x < m.nx && z < m.nz) s += m.S[z * m.nx + x]; }
+            if (s > best[0]) best = [s, phi, m.x0 + (X0 + dx) * m.res, m.z0 + (Z0 + dz) * m.res];
+          }
+        }
+        return best;
+      };
+      // tüm adaylar ince ızgarada puanlanır; en iyileri 3B hizalamaya gider (kaba harita bilerek gevşek bir üst sınırdır)
+      const ref = top.map((t) => { const b = fine(t[1], t[2], t[3]); return { score: b[0] / n, c: fromCand(b[1], b[2], b[3], cx, cz, ty) }; });
+      ref.sort((a, b) => b.score - a.score);
+      return ref.slice(0, around ? 12 : 24);
+    }
+    // Bir düzeltmenin son karede ne kadar inandırıcı olduğu: örtüşme × uyum (duvarlar ayrıca), duvar delen ışın olmamalı
+    const trust = (q) => (q.wallKnown >= 30 && q.occl <= 0.05 * q.known ? Math.min(q.inl, q.wallInl) * Math.min(1, q.kf / 0.6) : 0);
+    // Adayları 3B hizalayıp en iyisini seç; küresel aramada belirsizse (simetrik oda) reddet
+    function relocalize(SM, around, S1) {
+      if (!map || vol.frames - mapFrames > 30) { map = buildMaps(); mapFrames = vol.frames; }
+      if (!map) return null;
+      const ty = (around || C).t[1];
+      // önce yüksek bant (dağınıklıktan az etkilenir), yeterli nokta yoksa tüm yükseklikler
+      const pick = (S) => { const wh = map.high ? wallPoints(S, map.floor + 1.3, ty) : { n: 0 }; return wh.n >= 40 ? [wh, map.high] : [wallPoints(S), map.all]; };
+      const [wp, m] = pick(SM), cands = search2D(wp, around, m);
+      if (S1 && S1 !== SM && !around) { const [w1, m1] = pick(S1); for (const c of search2D(w1, null, m1)) cands.push(c); } // son kare tek başına da
+      const res = [];
+      for (const cd of cands) {
+        const r = icp(cd.c, SM, 12), q = quality(r.c, S1 || SM);
+        res.push({ c: r.c, q, score: trust(q) });
+      }
+      res.sort((a, b) => b.score - a.score);
+      if (o.debug) o.debug({ band: m === map.high ? 'yüksek' : 'tümü', wp: wp.n, cands: cands.length, res: res.slice(0, 4).map((r) => [+r.score.toFixed(2), +r.q.kf.toFixed(2), +(r.c.yaw * 180 / Math.PI).toFixed(0), r.c.t.map((v) => +v.toFixed(2))]) });
+      // mevcut hizalama (düzeltmesiz) da aday: neredeyse aynı iyilikteyse onu seç, gereksiz küçük kayma eklenmez
+      { const r0 = icp(C, SM, 12), q0 = quality(r0.c, S1 || SM), s0 = trust(q0);
+        if (res[0] && s0 >= 0.7 && s0 >= res[0].score - 0.05 && delta(r0.c, C, SM.cam).t < deadT() * 2) res.unshift({ c: delta(r0.c, C, SM.cam).t < deadT() && delta(r0.c, C, SM.cam).r < deadR() ? C : r0.c, q: q0, score: s0 }); }
+      const best = res[0]; if (!best || best.score < 0.7) return null;
+      if (!around) {
+        const rival = res.find((r) => r !== best && delta(r.c, best.c, SM.cam).t > 0.5);
+        if (rival && rival.score > best.score - 0.12) return null; // belirsiz
+      }
+      return best.c;
+    }
+    // Aday düzeltme ardışık karelerde tutarlı olmalı; uygulanan değer adayların ortalamasıdır (tek karenin gürültüsü kalıcı olmaz)
+    function confirm(cand, S, persist = o.persist) {
+      if (pending && delta(pending.c, cand, S.cam).t < 0.05 && delta(pending.c, cand, S.cam).r < 0.035) {
+        pending.n++; pending.sy += Math.sin(cand.yaw); pending.cy += Math.cos(cand.yaw); for (let i = 0; i < 3; i++) pending.st[i] += cand.t[i];
+        pending.c = { yaw: Math.atan2(pending.sy, pending.cy), t: pending.st.map((v) => v / pending.n) };
+      } else pending = { c: cand, n: 1, t0: now, sy: Math.sin(cand.yaw), cy: Math.cos(cand.yaw), st: cand.t.slice() };
+      // gerçek kayma/sıçrama kalıcıdır, hizalama gürültüsü geçicidir: hem kare sayısı hem süre şartı
+      return pending.n >= o.confirm && now - pending.t0 >= persist;
+    }
+    // Uyarlanır ölü bölge: hizalamanın kendi gürültüsünün (yok sayılan farkların %90'lık dilimi) 1,5 katından küçük sapma düzeltilmez
+    const p90 = (a) => { if (a.length < 15) return 0; const b = a.slice().sort((x, y) => x - y); return b[Math.floor(b.length * 0.9)]; };
+    const deadT = () => Math.max(o.deadT, 1.5 * p90(noiseT)), deadR = () => Math.max(o.deadR, 1.5 * p90(noiseR));
+    function commit(cand, S, ev) {
+      const d = delta(C, cand, S.cam);
+      stats.maxJump = Math.max(stats.maxJump, d.t); stats.maxTurn = Math.max(stats.maxTurn, d.r);
+      C = cand; pending = null; bad = 0;
+      return { ev, jump: d };
+    }
+
+    // Kayıp sırasında gelen karelerin noktaları birleştirilir: ARCore sıçradıktan sonra da kareler kendi aralarında tutarlıdır,
+    // birkaç karelik geniş görüş tek karenin belirsizliğini (dik açılı odada her köşe birbirine benzer) giderir.
+    function merge(list) {
+      let n = 0; for (const S of list) n += S.n;
+      const step = Math.max(1, Math.ceil(n / 2500)), pts = [], dep = [], nor = [];
+      let j = 0;
+      for (const S of list) for (let k = 0; k < S.n; k++, j++) {
+        if (j % step) continue;
+        pts.push(S.pts[k * 3], S.pts[k * 3 + 1], S.pts[k * 3 + 2]); dep.push(S.dep[k]); nor.push(S.nor[k * 3], S.nor[k * 3 + 1], S.nor[k * 3 + 2]);
+      }
+      return { pts: Float64Array.from(pts), dep: Float32Array.from(dep), nor: Float32Array.from(nor), n: dep.length, cam: list[list.length - 1].cam, merged: true };
+    }
+    function process(f) {
+      stats.frames++;
+      const S = sample(f);
+      const out = (integrate, extra) => {
+        if (integrate) stats.integrated++; else stats.held++;
+        const Cm = cmat(C);
+        return Object.assign({ integrate, state, M: mul4(Cm, f.M), C: Cm, event: null }, extra || {});
+      };
+      if (vol.frames < o.warmup || S.n < 40) { if (state === "init" && vol.frames >= o.warmup) state = "ok"; return out(state !== "lost"); }
+      if (state === "init") state = "ok";
+      // ARCore pozu fiziksel olarak imkânsız hızla değiştiyse (elde tutulan telefon 0,1 sn'de metrelerce gitmez)
+      // ARCore kendini yeniden konumlandırmış demektir: kare modelle doğrulanana kadar işlenmez.
+      const t = f.t ?? stats.frames / 10; now = t;
+      if (prev) {
+        const dt = Math.max(0.03, t - prev.t), dp = Math.hypot(S.cam[0] - prev.cam[0], S.cam[1] - prev.cam[1], S.cam[2] - prev.cam[2]);
+        // Sıçrayan poz modelle zaten uyuşuyorsa (ARCore haklı, ör. kısa takip kesintisi) kayıp sayılmaz
+        const qj = dp > 0.25 && dp / dt > 1.5 ? quality(C, S) : null;
+        // Modelle çelişmiyorsa (görülen yer henüz bilinmiyor, bilinen yüzeyin içinden de bakmıyor) ARCore'a güvenilir:
+        // aksi halde simetrik odada yanlış (ör. 180° dönük) bir eşleşmeye atlamak, hiç düzeltmemekten çok daha kötüdür.
+        const contra = qj && ((qj.kf >= o.newArea && qj.inl < o.badInl) || qj.occl > Math.max(20, 0.05 * qj.n));
+        if (qj && trust(qj) >= 0.75 && qj.kf >= 0.6) stats.verifiedJumps++;
+        else if (qj) {
+          // çelişmeyen sıçrama "şüpheli" kayıptır: bir süre çelişki çıkmazsa ARCore'a güvenilir (aşağıda)
+          suspect = !contra; state = "lost"; stats.arJumps++; stats.lostEvents++; lostFrames = 0; lostT0 = t; lastReloc = -1e9; pending = null; lostBuf = []; heldFrames = []; }
+      }
+      prev = { t, cam: S.cam };
+      const q0 = quality(C, S);
+      if (state === "lost") {
+        lostFrames++;
+        lostBuf.push(S); if (lostBuf.length > 45) lostBuf.shift();
+        heldFrames.push(f); if (heldFrames.length > 40) heldFrames.shift();
+        const SM = lostBuf.length > 1 ? merge(lostBuf) : S;
+        const start = pending ? pending.c : C;
+        let cand = null;
+        const r = icp(start, SM); const q = quality(r.c, S);
+        const contra0 = (q0.kf >= o.newArea && q0.inl < o.badInl) || q0.occl > Math.max(20, 0.05 * q0.n);
+        if (suspect && contra0) suspect = false; // model gerçekten çelişiyor: gerçek kayıp
+        if (suspect && lostFrames >= 12 && now - lostT0 >= 1.2) {
+          // 1,2 sn boyunca hiçbir kare modelle çelişmedi: ARCore pozu kabul, bekletilen kareler aynen işlenir
+          suspect = false; state = "ok"; stats.unverifiedJumps++; lostFrames = 0; pending = null;
+          const replay = heldFrames.slice(0, -1).map((h) => ({ frame: h, M: mul4(cmat(C), h.M) }));
+          stats.replayed += replay.length; lostBuf = []; heldFrames = [];
+          return out(true, { event: "accepted", q: q0, replay });
+        }
+        if (!pending && trust(q0) >= 0.75 && q0.kf >= 0.6 && delta(r.c, C, S.cam).t < deadT() * 3) cand = C; // ARCore pozu modelle uyuşuyor: düzeltme gerekmez
+        else if (r.ok && trust(q) >= 0.7) cand = r.c;
+        else {
+          if (pending) pending = null;
+          // önce son bilinen konumun çevresi (ARCore sıçramaları çoğunlukla orta büyüklükte), sonra tüm harita
+          if (now - lastReloc >= o.relocEvery) { lastReloc = now; cand = relocalize(SM, C, S) || (suspect ? null : relocalize(SM, null, S)) || null; }
+        }
+        if (cand && confirm(cand, S, 0.4)) {
+          const e = commit(pending.c, S, "relocalized"); state = "ok"; badSince = null; stats.relocs++; lostFrames = 0;
+          // bekletilen kareler bulunan konumla geri işlenir (son kare hariç: o, dönüş değeriyle işlenir)
+          const replay = heldFrames.slice(0, -1).map((h) => ({ frame: h, M: mul4(cmat(C), h.M) }));
+          stats.replayed += replay.length;
+          lostBuf = []; heldFrames = [];
+          return out(true, { event: e.ev, jump: e.jump, q: quality(C, S), replay });
+        }
+        if (lostFrames > o.giveUp && q0.kf < 0.15) { state = "ok"; stats.resumed++; lostFrames = 0; pending = null; lostBuf = []; heldFrames = []; return out(true, { event: "resumed", q: q0 }); }
+        return out(false, { q: q0 });
+      }
+      if (q0.kf < o.newArea) { pending = null; bad = 0; return out(true, { q: q0, newArea: true }); } // yeni bölge: doğrulanacak bir şey yok
+      const r1 = icp(C, S), q1 = quality(r1.c, S);
+      const good1 = r1.ok && q1.kf >= o.newArea && q1.inl >= o.goodInl;
+      const d = delta(C, r1.c, S.cam);
+      if (q0.inl >= o.badInl) {
+        // kare modelle (kabaca) uyumlu: işlenir. Fark ölü bölgeyi aşıyor, hizalama gerçekten iyileştiriyor ve kalıcıysa düzeltilir.
+        bad = 0; badSince = null;
+        const usable = good1 && r1.used >= 150 && q1.inl >= q0.inl - 0.02;
+        const over = d.t > deadT() || d.r > deadR();
+        const supports = usable && pending && delta(pending.c, r1.c, S.cam).t < 0.05 && delta(pending.c, r1.c, S.cam).r < 0.035;
+        if (usable && (supports || (over && q1.med < q0.med * 0.75))) {
+          if (confirm(r1.c, S)) {
+            // süre doldu: adayların ortalaması hâlâ ölü bölgenin dışındaysa gerçek kaymadır; değilse gürültüdür
+            const dm = delta(C, pending.c, S.cam);
+            if (dm.t > deadT() || dm.r > deadR()) { const e = commit(pending.c, S, "corrected"); stats.corrections++; return out(true, { event: e.ev, jump: e.jump, q: q1 }); }
+            pending = null; stats.ignored++;
+            return out(true, { q: q0, residual: d });
+          }
+          if (q0.inl >= o.goodInl && !over) { noiseT.push(d.t); noiseR.push(d.r); if (noiseT.length > 80) { noiseT.shift(); noiseR.shift(); } }
+          return out(true, { q: q0, state: "pending" });
+        }
+        if (q0.inl >= o.goodInl && r1.used >= 150) { noiseT.push(d.t); noiseR.push(d.r); if (noiseT.length > 80) { noiseT.shift(); noiseR.shift(); } }
+        if (d.t > 0.004 || d.r > 0.002) stats.ignored++;
+        if (usable) pending = null;
+        return out(true, { q: q0, residual: d });
+      }
+      // Kare modelle açıkça çelişiyor: işlenmez. Önce yerel hizalama, olmazsa çevrede 2B arama
+      if (badSince === null) badSince = now;
+      let cand = good1 ? r1.c : null;
+      if (!cand) cand = relocalize(S, C, S);
+      if (cand) {
+        if (confirm(cand, S, 0.3)) { const e = commit(pending.c, S, "corrected"); stats.corrections++; badSince = null; return out(true, { event: e.ev, jump: e.jump, q: quality(C, S) }); }
+        return out(false, { q: q0, state: "pending" });
+      }
+      if (++bad >= o.lostAfter && now - badSince >= 0.5) { state = "lost"; suspect = false; lostT0 = now; stats.lostEvents++; lostFrames = 0; lastReloc = -1e9; lostBuf = []; heldFrames = []; }
+      return out(false, { q: q0 });
+    }
+    // Kullanıcı "yeni bölge olarak devam et" derse: kayıp durumdan çık, ARCore pozuyla (son düzeltmeyle) sürdür
+    function resume() { if (state !== "lost") return false; state = "ok"; stats.resumed++; lostFrames = 0; pending = null; lostBuf = []; heldFrames = []; bad = 0; badSince = null; return true; }
+    return { process, resume, stats, get state() { return state; }, get lostFrames() { return lostFrames; }, get correction() { return cmat(C); }, _qualityC: (c, f) => quality(c, sample(f)), };
+  }
+
   return {
     mul4, perspective, lookAt, invertRigid, unprojectToView, transformPoint,
     TSDFVolume, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
     writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, triangulate,
-    projFromIntrinsics, nativeFrames, focusReport,
+    projFromIntrinsics, nativeFrames, focusReport, RoomTracker,
     SplatBuilder, buildSplats, fillSplatHoles, splatsFromMesh, writeSplatPLY, parseSplatPLY, colmapModel, zipStore, crc32, encodePNG, sharpness,
   };
 });

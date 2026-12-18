@@ -48,6 +48,11 @@ table.walls td:last-child{color:var(--muted)}
 #ar .cross::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:50%}
 #ar .cross.miss{border-color:#ffffff55}
 #ar .dist{position:absolute;left:50%;top:50%;transform:translate(-50%,26px);font-size:13px;font-weight:700;text-shadow:0 1px 3px #000}
+#ar .room{position:absolute;left:8px;right:8px;bottom:calc(env(safe-area-inset-bottom) + 74px);height:30vh;border-radius:14px;overflow:hidden;border:1px solid #ffffff2a;pointer-events:auto;background:#0b0d12e8}
+#ar .room canvas{width:100%;height:100%;display:block;touch-action:none}
+#ar .room .rs{position:absolute;left:8px;top:8px;right:8px;display:flex;gap:6px;flex-wrap:wrap;pointer-events:none}
+#ar .room .rv{position:absolute;right:8px;bottom:8px;pointer-events:auto;padding:6px 10px;font-size:12px}
+#ar .chip.bad{border-color:#ff6b6baa;color:#ffd0d0}
 #ar .actions{position:absolute;left:0;right:0;bottom:0;padding:12px 10px calc(env(safe-area-inset-bottom) + 14px);display:flex;gap:8px;justify-content:center;flex-wrap:wrap;background:linear-gradient(#0000,#000b);pointer-events:auto}
 #ar .actions .btn{flex:1;min-width:84px;max-width:170px}
 #busy{position:fixed;inset:0;background:#05090de0;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:700;z-index:9}
@@ -64,6 +69,7 @@ table.walls td:last-child{color:var(--muted)}
     <div class="controls">
       <button class="btn primary" id="startAR" disabled>AR ile odayı tara</button>
       <button class="btn primary hidden" id="startNative">Odayı tara (ARCore)</button>
+      <button class="btn hidden" id="startRoom" title="Taranan oda sanal bir maket olarak hafızada tutulur; telefonun o odadaki yeri sürekli takip edilir, küçük sapmalar yok sayılır, büyük sıçramalar düzeltilir">Sanal oda modu</button>
       <button class="btn hidden" id="showCaps">Telefonun yetenekleri</button>
       <button class="btn" id="openPhoto">Fotoğraf modu</button>
       <label class="btn" for="plyFile">PLY dosyası aç</label><input type="file" id="plyFile" accept=".ply" class="hidden">
@@ -172,7 +178,11 @@ table.walls td:last-child{color:var(--muted)}
   </div>
   <div class="cross miss hidden" id="arCross"></div><div class="dist" id="arDist"></div>
   <div class="msg" id="arMsg">Telefonu yavaşça gezdir…</div>
+  <div class="room hidden" id="arRoom"><canvas id="arRoomCv"></canvas>
+    <div class="rs"><span class="chip" id="arRoomState">Sanal oda: hazırlanıyor</span><span class="chip hidden" id="arRoomEv"></span></div>
+    <button class="btn rv" id="arRoomView">Üstten</button></div>
   <div class="actions" id="arActions">
+    <button class="btn hidden" id="arResume" title="Telefon modelde bulunamıyorsa: yeni bir bölgedesin, ARCore konumuyla devam et">Yeni bölge olarak devam</button>
     <button class="btn" id="arPause">Duraklat</button>
     <button class="btn" id="arMeasure">Ölç: A</button>
     <button class="btn" id="arPreview">Yüzey: açık</button>
@@ -182,6 +192,7 @@ table.walls td:last-child{color:var(--muted)}
 <div id="busy" class="hidden">Mesh oluşturuluyor…</div>
 
 <script src="scan-core.js"></script>
+<script src="room-view.js"></script>
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
@@ -442,8 +453,9 @@ async function importNative(id) {
     const keys = await (await fetch(base + "keys.json")).json();
     const bin = new Uint8Array(await (await fetch(base + "frames.bin")).arrayBuffer());
     const worker = await makeWorker();
-    worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range } });
-    Object.assign(AR, { worker, measures: [], depthType: "ARCore ham derinlik + güven (yerel)", stats: {}, session: null, native: { id, meta }, pending: 0 });
+    const room = meta.mode === "room";
+    worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range, track: room } });
+    Object.assign(AR, { worker, measures: [], depthType: room ? "ARCore yoğun derinlik + güven (yerel, sanal oda)" : "ARCore ham derinlik + güven (yerel)", stats: {}, session: null, native: { id, meta }, pending: 0, track: null, roomView: null });
     worker.onmessage = onWorkerMessage;
     const keyByFrame = new Map(keys.map((k) => [k.frame, k]));
     const samples = [];
@@ -451,6 +463,7 @@ async function importNative(id) {
     for (const r of C.nativeFrames(bin)) {
       samples.push({ focusD: r.focusD, lensState: r.lensState, afState: r.afState, centerDepth: r.centerDepth });
       const f = r.frame, k = keyByFrame.get(r.index);
+      f.t = r.t;
       if (k) {
         const blob = await (await fetch(base + k.file)).blob();
         f.key = { blob, CW: k.W, CH: k.H, Pc: C.projFromIntrinsics(k.W, k.H, k.fx, k.fy, k.cx, k.cy), sharp: k.sharp };
@@ -500,7 +513,7 @@ function showCaps() {
 async function checkSupport() {
   if (NATIVE) {
     $("#startAR").classList.add("hidden"); $("#openPhoto").classList.add("hidden");
-    $("#startNative").classList.remove("hidden"); $("#showCaps").classList.remove("hidden");
+    $("#startNative").classList.remove("hidden"); $("#showCaps").classList.remove("hidden"); $("#startRoom").classList.remove("hidden");
     $("#checks").innerHTML = `<li><b class="y">✓</b>Yerel uygulama (ARCore doğrudan): ham derinlik + güven görüntüsü, otomatik odak, odak mesafesi, tam çözünürlüklü fotoğraflar</li>`;
     setStatus("Yerel ARCore");
     return;
@@ -515,6 +528,7 @@ async function checkSupport() {
   add(typeof Worker !== "undefined", "Arka plan işçisi (Web Worker)");
   $("#checks").innerHTML = rows.join("");
   $("#startAR").disabled = !ar;
+  $("#startRoom").classList.toggle("hidden", !ar); $("#startRoom").disabled = !ar;
   setStatus(ar ? "AR hazır" : "AR yok · fotoğraf modu / görüntüleyici");
 }
 
@@ -541,7 +555,7 @@ async function requestARSession(overlay) {
   throw err;
 }
 
-async function startAR() {
+async function startAR(opts = {}) {
   const overlay = $("#ar");
   overlay.classList.remove("hidden");
   $("#arActions").addEventListener("beforexrselect", (e) => e.preventDefault());
@@ -566,7 +580,7 @@ async function startAR() {
   try { if (!feats || feats.includes("camera-access")) binding = new XRWebGLBinding(session, gl); } catch {}
 
   const worker = new Worker("tsdf-worker.js");
-  worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range } });
+  worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range, track: !!opts.track } });
   Object.assign(AR, {
     session, gl, refSpace, hitSource, binding, worker, r: makeGL(gl), live: makeLiveMesh(gl), cam: null, previewEvery: 1200,
     scanning: true, preview: true, frame: 0, t0: performance.now(), paused: 0, pauseAt: 0,
@@ -576,6 +590,9 @@ async function startAR() {
     cov: null, stats: { ms: 0, blocks: 0, mem: 0 }, depthType: session.depthType || null, depthFormat: session.depthDataFormat || "luminance-alpha",
   });
   worker.onmessage = onWorkerMessage;
+  AR.track = null; AR.roomView = null;
+  $("#arRoom").classList.toggle("hidden", !opts.track); $("#arResume").classList.add("hidden");
+  if (opts.track) { try { AR.roomView = RoomView($("#arRoomCv")); } catch (e) { console.warn(e); } }
   $("#arCross").classList.toggle("hidden", !hitSource);
   $("#arMeasure").classList.toggle("hidden", !hitSource);
   updateARButtons();
@@ -585,9 +602,10 @@ async function startAR() {
 
 function onWorkerMessage(e) {
   const m = e.data;
-  if (m.type === "integrated") { AR.busy = false; AR.stats = m; if (AR.pending) AR.pending--; }
+  if (m.type === "integrated") { AR.busy = false; AR.stats = m; if (AR.pending) AR.pending--; if (m.track) onTrack(m.track); }
   else if (m.type === "preview") {
     AR.previewBusy = false;
+    if (AR.roomView && m.mesh) AR.roomView.setMesh(m.mesh);
     if (AR.live && AR.session && m.mesh) AR.live.set(m.mesh);
     if (m.ms) AR.previewEvery = Math.max(1200, Math.min(5000, m.ms * 5)); // işçiyi önizlemeyle boğma
     if (m.coverage) { AR.cov = m.coverage; updateCoverage(); }
@@ -597,6 +615,22 @@ function onWorkerMessage(e) {
   else if (m.type === "error") { console.error(m.error); AR.busy = false; AR.previewBusy = false; if (!$("#busy").classList.contains("hidden")) { $("#busy").classList.add("hidden"); alert("İşleme hatası: " + m.error.split("\n")[0]); } }
 }
 
+// Sanal oda takibinin durumu (işçiden): telefonu maketin içinde göster, kaybolunca kullanıcıyı yönlendir
+const TRACK_TXT = { init: "Sanal oda: oda kuruluyor", ok: "Sanal oda: takipte", pending: "Sanal oda: fark doğrulanıyor", lost: "Sanal oda: konum kayboldu" };
+function onTrack(tr) {
+  AR.track = tr;
+  if (AR.roomView) AR.roomView.setPhone(tr.M, tr.state === "ok" && !tr.integrate ? "held" : tr.state);
+  if (!AR.session) return;
+  const st = $("#arRoomState"); st.textContent = TRACK_TXT[tr.state] || tr.state; st.className = "chip " + (tr.state === "lost" ? "bad" : tr.state === "ok" ? "ok" : "todo");
+  if (tr.event) {
+    const ev = $("#arRoomEv"), j = tr.jump ? ` (${Math.round(tr.jump.t * 100)} cm, ${Math.round((tr.jump.r * 180) / Math.PI)}°)` : "";
+    ev.textContent = tr.event === "relocalized" ? "Yeniden bulundu" + j + (tr.replayed ? ` · ${tr.replayed} kare geri işlendi` : "") : tr.event === "corrected" ? "Kayma düzeltildi" + j : tr.event === "accepted" ? "Telefon konumu doğrulandı" + (tr.replayed ? ` · ${tr.replayed} kare geri işlendi` : "") : "Yeni bölge";
+    ev.classList.remove("hidden"); clearTimeout(AR.evTimer); AR.evTimer = setTimeout(() => ev.classList.add("hidden"), 4000);
+  }
+  $("#arResume").classList.toggle("hidden", !(tr.state === "lost" && tr.lost > 25));
+}
+$("#arResume").onclick = () => { if (AR.worker) AR.worker.postMessage({ type: "resume" }); $("#arResume").classList.add("hidden"); };
+$("#arRoomView").onclick = () => { if (!AR.roomView) return; const v = AR.roomView.view; v.mode = v.mode === "top" ? "follow" : "top"; $("#arRoomView").textContent = v.mode === "top" ? "Arkadan" : "Üstten"; };
 function updateARButtons() {
   $("#arPause").textContent = AR.scanning ? "Duraklat" : "Devam et";
   $("#arPreview").textContent = "Yüzey: " + (AR.preview ? "açık" : "kapalı");
@@ -718,7 +752,7 @@ function onXRFrame(t, frame) {
           const f = {
             depth: g.depth, W: g.W, H: g.H, T: Float32Array.from(tr.matrix), Tinv: Float32Array.from(tr.inverse.matrix),
             P: Float32Array.from(view.projectionMatrix), M: Float32Array.from(view.transform.matrix), Minv: Float32Array.from(view.transform.inverse.matrix),
-            color, CW, CH, colorFlip: settings.flip,
+            color, CW, CH, colorFlip: settings.flip, t: t / 1000,
           };
           // Anahtar kare: yavaş hareket, yeni bakış açısı (konum ≥ 20 cm ya da yön ≥ 15°), en az 0,4 sn arayla
           if (color && omega < 0.6 && AR.keys.length < KEY_MAX && t - AR.lastKeyT > 400) {
@@ -742,15 +776,17 @@ function onXRFrame(t, frame) {
       }
     }
     if (AR.scanning && tracked && AR.frame > 90 && !AR.depthOK) msg = "Derinlik verisi gelmiyor. Biraz hareket et";
+    if (!msg && AR.track && AR.track.state === "lost") msg = "Konum kayboldu: telefonu daha önce taradığın bir duvara çevir";
 
     // Önizleme ve kapsama (her ~1.2 sn)
     const now = performance.now();
-    if (AR.preview && !AR.previewBusy && now - AR.lastPreview > AR.previewEvery && AR.sent) {
+    if ((AR.preview || AR.roomView) && !AR.previewBusy && now - AR.lastPreview > AR.previewEvery && AR.sent) {
       AR.previewBusy = true; AR.lastPreview = now;
       AR.covTick = (AR.covTick || 0) + 1;
       AR.worker.postMessage({ type: "preview", coverage: AR.covTick % 3 === 1 });
     }
 
+    if (AR.roomView && AR.frame % 2 === 0) AR.roomView.draw();
     // Hit-test (ölçüm artısı)
     AR.hit = null;
     if (AR.hitSource) {
@@ -800,7 +836,7 @@ function onMesh(m) {
   if (!m.keys) { AR.worker.terminate(); AR.worker = null; }
   const mesh = m.mesh;
   if (!mesh.vcount) { alert("Yüzey çıkarılamadı. Daha uzun ve yavaş tara."); return; }
-  openResult(mesh, m.room, { title: AR.native ? AR.native.id : "Yeni tarama", measures: AR.measures, source: "ar", voxel: m.voxel, trajectory: m.trajectory, depthType: AR.depthType, ms: m.ms, native: AR.native || null });
+  openResult(mesh, m.room, { title: AR.native ? AR.native.id : "Yeni tarama", measures: AR.measures, source: "ar", voxel: m.voxel, trajectory: m.trajectory, depthType: AR.depthType, ms: m.ms, native: AR.native || null, track: AR.track ? AR.track.stats : null });
   if (AR.native) AR.native = null;
   if (m.keys) { current.splatPending = true; $("#viewerInfo").textContent = `Fotogerçekçi model: 0/${m.keys} foto…`; }
 }
@@ -884,6 +920,9 @@ function renderDims(room, meta) {
   if (fr) notes.push(fr.ok
     ? `Odak ile mesafe: mercek odağından hesaplanan mesafe ARCore derinliğiyle karşılaştırıldı (${fr.tested} bağımsız kare, ${fmtM(fr.dRange[0])}–${fmtM(fr.dRange[1])}): ortanca sapma %${(fr.medRelErr * 100).toFixed(1)}, %90'ı %${(fr.p90RelErr * 100).toFixed(1)} içinde. Ölçüler derinlikten alınır; odak bağımsız bir sağlama olarak kullanılır.`
     : `Odak ile mesafe hesaplanamadı: ${fr.reason} (${fr.settled}/${fr.frames} kare odaklıydı).`);
+  const ts = meta && meta.track;
+  if (ts) notes.push(`Sanal oda takibi: ${ts.frames} kare odaya hizalandı; ${ts.ignored} küçük sapma yok sayıldı, ${ts.corrections} kayma düzeltildi, ${ts.relocs} kez telefon yeniden bulundu` + (ts.verifiedJumps || ts.unverifiedJumps ? `, ARCore konum sıçramalarından ${(ts.verifiedJumps || 0) + (ts.unverifiedJumps || 0)} tanesi modelle tutarlı bulunup aynen kabul edildi` : "") +
+    (ts.arJumps ? ` (ARCore ${ts.arJumps} kez sıçradı)` : "") + (ts.replayed ? `; kayıp sırasında bekletilen ${ts.replayed} kare doğru konumla geri işlendi` : "") + (ts.held - (ts.replayed || 0) > 0 ? `; konumu doğrulanamayan ${ts.held - (ts.replayed || 0)} kare modele katılmadı` : "") + (ts.resumed ? `; ${ts.resumed} kez "yeni bölge" olarak devam edildi` : "") + ".");
   const nm = meta && meta.native && meta.native.meta;
   if (nm) notes.push(`Yerel tarama: ${nm.device.manufacturer} ${nm.device.model}, kamera ${nm.cameraConfig.cpu || "?"}${nm.cameraConfig.depthSensor ? " + ToF" : ""}, ${nm.frames} derinlik karesi, ${nm.keys} tam çözünürlüklü foto; düşük güvenli derinlik pikselleri atıldı.`);
   $("#dimsNote").innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join("");
@@ -1196,8 +1235,9 @@ $("#pBack").onclick = () => {
   show("#home");
 };
 
-$("#startAR").onclick = startAR;
-$("#startNative").onclick = () => NATIVE.startScan();
+$("#startAR").onclick = () => startAR();
+$("#startNative").onclick = () => NATIVE.startScan("normal");
+$("#startRoom").onclick = () => (NATIVE ? NATIVE.startScan("room") : startAR({ track: true }));
 $("#showCaps").onclick = showCaps;
 checkSupport(); loadScanList();
 </script>

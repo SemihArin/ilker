@@ -71,9 +71,13 @@ class MainActivity : Activity() {
     }
 
     inner class Bridge {
-        @JavascriptInterface fun version(): String = "7.0"
+        @JavascriptInterface fun version(): String = "8.0"
 
-        @JavascriptInterface fun startScan() { runOnUiThread { @Suppress("DEPRECATION") startActivityForResult(Intent(this@MainActivity, ScanActivity::class.java), 7) } }
+        @JavascriptInterface fun startScan() = startScan("normal")
+        /** mode: "normal" (ham derinlik) ya da "room" (sanal oda: yoğun derinlik + canlı oda takibi) */
+        @JavascriptInterface fun startScan(mode: String) {
+            runOnUiThread { @Suppress("DEPRECATION") startActivityForResult(Intent(this@MainActivity, ScanActivity::class.java).putExtra("mode", mode), 7) }
+        }
 
         @JavascriptInterface fun capabilities(): String {
             val o = JSONObject()
