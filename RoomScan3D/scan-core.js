@@ -2043,9 +2043,50 @@
   // ---- Derinlik birleştirme: ham (ARCore raw) + yoğun (ARCore full) → füzyona girecek derinlik ve güven ----
   // Kurallar (v10.3, Kotlin DepthFill ile aynı): ham piksel güveni ≥ rawMin ise ham; yoksa yoğun derinlik
   // (fillMin–fillMax m) bakışa maxTan'dan dik değilse (kenar rampası değilse) güven fillConf ile doldurulur.
-  const DEPTH_RULES = { rawMin: 40, fillTan: 3.73, fillMin: 0.3, fillMax: 5.0, fillConf: 50 };
+  const DEPTH_RULES = { rawMin: 40, fillTan: 3.73, fillMin: 0.3, fillMax: 5.0, fillConf: 50, anchor: true, anchorConf: 120, anchorCell: 20, anchorMin: 30 };
+  // Çapa düzeltmesi: yoğun derinliğin (ARCore ML tahmini) düşük frekanslı ölçek hatası, aynı karedeki güvenli ham
+  // ölçümlerle (çapa) giderilir. Görüntü kaba hücrelere bölünür; her hücrede ham/yoğun oranının ortancası alınır,
+  // çapası olmayan hücreler komşulardan (yoksa karenin genel oranından) doldurulur, oran alanı çift doğrusal
+  // ara değerlemeyle yoğun derinliğe uygulanır.
+  function anchorDense(f, R) {
+    const { W, H, depth, conf, dense } = f, cs = R.anchorCell, GW = Math.ceil(W / cs), GH = Math.ceil(H / cs);
+    const cells = Array.from({ length: GW * GH }, () => []), all = [];
+    for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+      const i = r * W + c, d = depth[i], e = dense[i];
+      if (!(d > 0 && e > 0 && conf[i] >= R.anchorConf)) continue;
+      const q = d / e; if (!(q > 0.7 && q < 1.4)) continue;
+      cells[Math.floor(r / cs) * GW + Math.floor(c / cs)].push(q); all.push(q);
+    }
+    if (all.length < R.anchorMin) return 0;
+    const med = (a) => { a.sort((x, y) => x - y); return a[a.length >> 1]; };
+    const g = new Float32Array(GW * GH).fill(NaN), gm = med(all);
+    for (let k = 0; k < cells.length; k++) if (cells[k].length >= 3) g[k] = med(cells[k]);
+    // boş hücreler: komşu ortalamasıyla genişleyerek doldur, en sonda genel ortanca
+    for (let it = 0; it < GW + GH; it++) {
+      let changed = false; const n = g.slice();
+      for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+        const k = y * GW + x; if (!isNaN(g[k])) continue;
+        let s = 0, m = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const yy = y + dy, xx = x + dx; if (yy < 0 || xx < 0 || yy >= GH || xx >= GW) continue; const v = g[yy * GW + xx]; if (!isNaN(v)) { s += v; m++; } }
+        if (m) { n[k] = (s / m) * 0.7 + gm * 0.3; changed = true; }
+      }
+      g.set(n); if (!changed) break;
+    }
+    for (let k = 0; k < g.length; k++) if (isNaN(g[k])) g[k] = gm;
+    for (let r = 0; r < H; r++) {
+      const gy = Math.min(GH - 1, Math.max(0, (r + 0.5) / cs - 0.5)), y0 = Math.floor(gy), y1 = Math.min(GH - 1, y0 + 1), fy = gy - y0;
+      for (let c = 0; c < W; c++) {
+        const i = r * W + c; if (!(dense[i] > 0)) continue;
+        const gx = Math.min(GW - 1, Math.max(0, (c + 0.5) / cs - 0.5)), x0 = Math.floor(gx), x1 = Math.min(GW - 1, x0 + 1), fx = gx - x0;
+        const q = (g[y0 * GW + x0] * (1 - fx) + g[y0 * GW + x1] * fx) * (1 - fy) + (g[y1 * GW + x0] * (1 - fx) + g[y1 * GW + x1] * fx) * fy;
+        dense[i] *= q;
+      }
+    }
+    return all.length;
+  }
   function fixRules(f, R) {
     const { W, H, depth, conf, dense } = f, fx = f.fx || f.P[0] * W / 2, fy = f.fy || f.P[5] * H / 2;
+    if (R.anchor) f.anchors = anchorDense(f, R);
     const dv = (r, c) => dense[r * W + c];
     for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
       const i = r * W + c;

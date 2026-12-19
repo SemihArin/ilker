@@ -317,3 +317,33 @@ class LongIntMap(capacity: Int) {
         for (i in ok.indices) if (ou[i]) put(ok[i], ov[i])
     }
 }
+
+/**
+ * Nesne modu: nesnenin çevresinde hangi açılardan fotoğraf çekildiği. Nesne merkezi ilk sağlam
+ * merkez derinliğinden (ekranın ortasındaki nokta) alınır; çevre 24 yön × 3 yükseklik (0–30°, 30–60°, 60–90°).
+ */
+class OrbitCoverage(val azBins: Int = 24) {
+    var center: FloatArray? = null; private set
+    private val hit = Array(3) { BooleanArray(azBins) }
+    fun setCenterFrom(pose: FloatArray, depth: Float) {
+        if (center != null || depth.isNaN() || depth < 0.1f || depth > 2.5f) return
+        center = floatArrayOf(pose[12] - pose[8] * depth, pose[13] - pose[9] * depth, pose[14] - pose[10] * depth)
+    }
+    /** Kamera konumunu kaydet; dönüş: (yön kutusu, yükseklik halkası) ya da null. */
+    fun add(pose: FloatArray): IntArray? {
+        val c = center ?: return null
+        val dx = pose[12] - c[0]; val dy = pose[13] - c[1]; val dz = pose[14] - c[2]
+        val h = sqrt(dx * dx + dz * dz); if (h + abs(dy) < 1e-3f) return null
+        val el = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), h.toDouble()))
+        if (el < -10) return null
+        val ring = min(2, max(0, (el / 30).toInt()))
+        var az = kotlin.math.atan2(dx.toDouble(), dz.toDouble()); if (az < 0) az += 2 * Math.PI
+        val b = min(azBins - 1, (az / (2 * Math.PI) * azBins).toInt())
+        hit[ring][b] = true
+        return intArrayOf(b, ring)
+    }
+    fun ringFraction(ring: Int) = hit[ring].count { it }.toFloat() / azBins
+    /** Toplam kapsama: alt iki halka asıl, üst halka yarım ağırlık. */
+    fun total() = (ringFraction(0) + ringFraction(1) + 0.5f * ringFraction(2)) / 2.5f
+    fun distance(pose: FloatArray): Float { val c = center ?: return Float.NaN; return sqrt((pose[12] - c[0]).let { it * it } + (pose[13] - c[1]).let { it * it } + (pose[14] - c[2]).let { it * it }) }
+}

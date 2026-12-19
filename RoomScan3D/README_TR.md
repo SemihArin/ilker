@@ -13,6 +13,47 @@ derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek m
 (SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
 3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
 
+## Nesne modu: fotoğraflardan ayrıntılı 3D model (v10.5)
+
+Ana ekrandaki **Nesne modelle** düğmesi. Nesneyi (desenli bir zemine) koy, ekranın ortasına al ve 30–60 cm
+uzaktan **yavaşça** etrafında bir tur, sonra biraz yukarıdan ikinci bir tur dön. Ekranda "Nesne çevresi" yüzdesi
+(24 yön × 3 yükseklik halkası) görünür; %85'i geçince Bitir. Telefon bu modda her ~3 cm ya da 4°'de bir keskin
+fotoğraf çeker (en çok 200).
+
+Model **fotoğrafların kendisinden** çıkar (çok görüşlü stereo, `mvs.js`):
+
+1. **Noktalar yalnızca fotoğraf konumu için.** Her fotoğrafta köşe noktaları bulunur, komşu fotoğraflarda kutupsal
+   doğru boyunca eşleştirilir (karşılıklı en iyi + oran testi), izler en az 3 fotoğrafta görülmeli (iki görüşlü
+   yanlış eşleşme kutupsal doğru üstünde ayırt edilemez). Her gözlem, referans yamayla **afin yama hizalaması**yla
+   (bakış açısına göre yamanın eğilmesi geometriden tahmin edilip incelenir) alt piksele oturtulur. İzler
+   noktayı görmesi gereken diğer fotoğraflara uzatılır. Ardından **demet ayarı** (bundle adjustment): ARCore pozu
+   başlangıç ve zayıf öncül (σ 5 mm / 0,5°; ölçek ARCore'dan), Huber ağırlıklı Gauss-Newton; iki tur (önce gevşek,
+   sonra sıkı eşikler). Bu noktalar modele **girmez**.
+2. **Her fotoğraf için derinlik haritası ("kabartma"):** komşu 4 fotoğrafla düzlem taraması, 7×7 NCC, en iyi 2
+   komşunun ortalaması, alt-düzlem inceltme, doku ve benzersizlik kapıları.
+3. **Birbirine benzeyenlerin birleşmesi:** bir derinlik pikseli en az 2 başka fotoğrafın derinliğiyle %1 içinde
+   tutarlıysa kalır; tutarlı haritalar ince vokselli (nesne yarıçapı/140, ~1,3 mm) TSDF'de birleşir → mesh.
+4. **Renk:** her köşe, onu görünür ve en dik gören fotoğrafların tam çözünürlüklü piksellerinden (cos⁴ ağırlık).
+
+Derinlik haritaları telefonun çekirdeklerine dağıtılır (`mvs-worker.js`: ana işçi + en çok 3 yardımcı).
+Ayarlardaki "Nesne modeli ayrıntısı": Hızlı (48 foto, 192 px harita), Dengeli (72 foto, 256 px), Çok ayrıntılı
+(110 foto, 320 px). Çıktı: OBJ / PLY (köşe renkli), rapor JSON, kamera yolu.
+
+**Sınama (sentetik nesne, 40 fotoğraf 640×480; `test/mvs.test.js`):**
+
+| | Konum hatası yok | ARCore'a 2 mm / 0,2° hata eklenmiş, düzeltme kapalı | aynı hata, düzeltme açık |
+|---|---|---|---|
+| Yüzeye uzaklık, medyan | 0,53 mm | 0,84 mm | 0,54 mm |
+| %90'lık dilim | 1,34 mm | 2,53 mm | 1,35 mm |
+| Tamlık (3 mm içinde) | %94,3 | %77,9 | %94,3 |
+
+Komşu fotoğraflar arası göreli açı hatası 0,144° → 0,011°. Konum düzeltmesinin çözücüsü kusursuz gözlemlerle ayrıca
+sınandı (0,144° → 0,000°). Yama hizalaması: yalnız öteleme 30° bakış farkında 0,83 piksel medyan hata, afin 0,21
+piksel. Daha büyük ARCore hatasında (6 mm / 0,6°) göreli açı hatası 0,434° → 0,131°'ye iner, tamamen düzelmez.
+
+**Sınırlar:** desensiz, parlak, cam ve ince (tel, yaprak) yüzeyler fotoğraflardan çıkmaz. Nesnenin altı görünmez.
+Masaüstünde 40 fotoğraf ~85 sn (tek iş parçacığı); telefonda birkaç dakika sürer. Gerçek telefonda henüz sınanmadı.
+
 ## Sanal oda simülatörü ve sinir ağı (v10.4)
 
 `ml/` klasörü:
@@ -329,14 +370,18 @@ node server.js        # → https://TELEFON_IP:8080
 
 - `index.html`: arayüz, WebXR döngüsü, mesh görüntüleyici
 - `room-view.js`, `live.html`: sanal oda modunun canlı maketi (WebXR'da ve yerel uygulamanın küçük penceresinde)
+- `mvs.js`, `mvs-worker.js`: nesne modu (fotoğraf konumu düzeltme, derinlik haritaları, birleştirme, renk; çok iş parçacıklı)
 - `tsdf-worker.js`: sanal oda takibi (`RoomTracker`), TSDF füzyonu, mesh çıkarımı, anahtar kareler ve splat üretimi (Web Worker)
 - `scan-core.js`: TSDF, Surface Nets, oda analizi, temiz model, splatlar, PLY/OBJ/SVG/DXF/3DGS/COLMAP/ZIP (tarayıcı, Worker ve Node'da ortak)
 - `server.js`: bağımlılıksız sunucu (`/api/scan`, `/api/scans`, `/api/capture`, isteğe bağlı HTTPS)
-- `test/`: sentetik sahne, çekirdek, splat, tarayıcı, yerel kayıt (`native.test.js`) ve yerel uygulama arayüzü (`native-browser.test.js`), sanal oda takibi (`tracker.test.js`), paralel füzyon (`parallel.test.js`) ve canlı pencere (`room-browser.test.js`) testleri
+- `test/`: sentetik sahne, çekirdek, splat, tarayıcı, yerel kayıt (`native.test.js`) ve yerel uygulama arayüzü (`native-browser.test.js`), sanal oda takibi (`tracker.test.js`), paralel füzyon (`parallel.test.js`) canlı pencere (`room-browser.test.js`), nesne modu (`mvs.test.js`, `object-browser.test.js`, sahne: `object-scene.js`) testleri
 - `tools/`: performans ölçümü (`bench.js`), gerçek veri (TUM RGB-D) dönüştürücü, mesh doğrulaması (`tum_eval.js`), splat yeni görüş testi (`tum_splat.js`)
 
 ## Kaynaklar
 
+- Çok görüşlü stereo, piksel bazında görüş seçimi ve tutarlılık süzgeci (COLMAP MVS, Schönberger ve ark. 2016): https://demuc.de/papers/schoenberger2016mvs.pdf
+- Afin yama hizalaması (Lucas-Kanade 20 Years On, Baker ve Matthews): https://www.ri.cmu.edu/pub_files/pub3/baker_simon_2002_3/baker_simon_2002_3.pdf
+- Demet ayarı (Bundle Adjustment — A Modern Synthesis, Triggs ve ark.): https://lear.inrialpes.fr/pubs/2000/TMHF00/Triggs-va99.pdf
 - SDF'ye doğrudan hizalama ile kamera takibi (Bylow ve ark. 2013): https://www.roboticsproceedings.org/rss09/p35.pdf
 - Korelasyonlu tarama eşleme, yeniden konumlama (Cartographer, Hess ve ark. 2016): https://research.google/pubs/real-time-loop-closure-in-2d-lidar-slam/
 - WebXR Depth Sensing: https://immersive-web.github.io/depth-sensing/

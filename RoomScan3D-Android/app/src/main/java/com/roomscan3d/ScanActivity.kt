@@ -90,7 +90,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private var bytes = 0L
     private var frames = 0
     private val keys = JSONArray()
-    private val policy = KeyframePolicy()
+    private var policy = KeyframePolicy()
+    private val orbit = OrbitCoverage()
     private val sharpGate = SharpGate()
     private val focus = FocusModel()
     @Volatile private var scanning = true
@@ -114,6 +115,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private var lensInfo: JSONObject? = null
     private var mode = "normal"
     private val room get() = mode == "room"
+    private val objectMode get() = mode == "object"
     private var live: WebView? = null
     @Volatile private var liveReady = false
     @Volatile private var liveState = ""
@@ -125,7 +127,9 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mode = intent.getStringExtra("mode") ?: "normal"
-        val id = (if (room) "oda_" else "tarama_") + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
+        // nesne modu: sık ve keskin fotoğraf (her ~3 cm ya da 4°), en çok 200; noktalar yalnızca konum için
+        if (objectMode) policy = KeyframePolicy(minMove = 0.03f, minAngleCos = 0.99756f, minIntervalS = 0.2, maxKeys = 200)
+        val id = (if (room) "oda_" else if (objectMode) "nesne_" else "tarama_") + SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
         dir = File(File(filesDir, "scans"), id).apply { mkdirs() }
         File(dir, "keys").mkdirs()
 
@@ -276,6 +280,11 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         if (!fd.isNaN()) sb.append(" → ${fmtM(fd)} (sapma ±${(focus.medRelErr * 100).roundToInt()}%, ${focus.samples} örnek)")
         else sb.append(" (kalibrasyon: ${focus.samples}/12 örnek)")
         if (room) sb.append("\nSanal oda: ${when (liveState) { "ok" -> "takipte"; "pending" -> "fark doğrulanıyor"; "lost" -> "KONUM KAYBOLDU"; "init" -> "oda kuruluyor"; else -> "hazırlanıyor" }} $liveInfo · ${cloud.size} nokta")
+        else if (objectMode) {
+            val c = orbit.center
+            if (c == null) sb.append("\nNesneyi ekranın ortasına al (0,2–2,5 m)")
+            else sb.append("\nNesne çevresi: %${(orbit.total() * 100).roundToInt()} · alt %${(orbit.ringFraction(0) * 100).roundToInt()} · orta %${(orbit.ringFraction(1) * 100).roundToInt()} · üst %${(orbit.ringFraction(2) * 100).roundToInt()} · uzaklık ${fmtM(orbit.distance(lastRecPose ?: FloatArray(16)))}")
+        }
         else sb.append("\n${cloud.size} doğrulanmış nokta (${cloud.map.count - cloud.size} aday, ${cloud.map.removed} boşlukta kalan silindi)")
         if (scanning && frames == 0) {
             sb.append("\nTanı (kip ${depthModeName.ifEmpty { "?" }}): ham derinlik yok ${diag[D_NORAW]} · aynı derinlik ${diag[D_STALE]} · hızlı ${diag[D_FAST]} · hareketsiz ${diag[D_STILL]} · güven yok ${diag[D_NOCONF]} · hata ${diag[D_ERR]} · renk yok ${diag[D_NOCOLOR]} · kenar rampası ${diag[D_RAMP]}")
@@ -286,6 +295,9 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         warn.text = when {
             trackMsg.isNotEmpty() -> trackMsg
             room && liveState == "lost" -> "Konum kayboldu: telefonu daha önce taradığın bir duvara çevir"
+            objectMode && omega > 0.6f -> "Yavaş: nesne modunda fotoğraflar keskin olmalı"
+            objectMode && orbit.center != null && policy.count >= 200 -> "Fotoğraf sınırı (200) doldu: Bitir'e bas"
+            objectMode && orbit.center != null && orbit.total() > 0.85f -> "Çevre tamam: istersen Bitir'e bas"
             omega > 1.2f -> "Çok hızlı. Daha yavaş dön"
             else -> ""
         }
@@ -389,6 +401,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
 
         val center = ImageOps.centerDepth(depthLive, confLive, W, H)
         lastCenter = center
+        if (objectMode) orbit.setCenterFrom(pose, center)
         val settled = lensState == 0 && (afState == 2 || afState == 4) // mercek duruyor, AF odaklandı
         if (settled && lastFocusD > 0 && !center.isNaN()) { focus.add(lastFocusD, center); if (focus.samples % 10 == 0) focus.fit() }
 
@@ -421,13 +434,16 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                 if (novel && sharpGate.offer(t, sharp)) {
                     val nv21 = ImageOps.toNV21(iw, ih, y, yP.rowStride, yP.pixelStride, u, v, uP.rowStride, uP.pixelStride)
                     policy.accept(t, pose)
+                    if (objectMode) orbit.add(pose)
                     val idx = keys.length() + 1
                     val name = "keys/k%05d.jpg".format(idx)
                     val entry = JSONObject().apply {
                         put("frame", frames); put("file", name); put("W", iw); put("H", ih)
                         put("fx", ifl[0].toDouble()); put("fy", ifl[1].toDouble()); put("cx", ipp[0].toDouble()); put("cy", ipp[1].toDouble())
                         put("sharp", sharp.toDouble()); put("focusD", lastFocusD.toDouble()); put("t", t)
+                        if (!center.isNaN()) put("centerDepth", center.toDouble())
                         put("pose", JSONArray(pose.map { it.toDouble() }))
+                        if (objectMode) orbit.center?.let { c -> put("objectCenter", JSONArray(c.map { it.toDouble() })) }
                     }
                     keys.put(entry)
                     if (imageIntr == null) imageIntr = JSONObject().apply { put("W", iw); put("H", ih); put("fx", ifl[0].toDouble()); put("fy", ifl[1].toDouble()); put("cx", ipp[0].toDouble()); put("cy", ipp[1].toDouble()) }
@@ -473,6 +489,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             out = null
             val meta = JSONObject().apply {
                 put("format", "roomscan3d-native"); put("version", 1); put("mode", mode)
+                if (objectMode) orbit.center?.let { c -> put("objectCenter", JSONArray(c.map { it.toDouble() })); put("orbitCoverage", orbit.total().toDouble()) }
                 put("device", JSONObject().apply { put("manufacturer", Build.MANUFACTURER); put("model", Build.MODEL); put("sdk", Build.VERSION.SDK_INT) })
                 put("cameraConfig", configInfo ?: JSONObject()); put("depthMode", depthModeName)
                 put("frames", frames); put("keys", keys.length()); put("bytes", bytes)

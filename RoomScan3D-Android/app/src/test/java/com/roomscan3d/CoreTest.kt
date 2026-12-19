@@ -249,4 +249,24 @@ class CoreTest {
         DepthFill.fill(depth, conf, dense, W, H, f, f)
         assertEquals(1234, depth[5].toInt())
     }
+
+    @Test fun orbitCoverageCountsDirectionsAroundObject() {
+        val oc = OrbitCoverage()
+        // kamera (0,0.1,0.5) → −z'ye bakıyor, merkez derinliği 0.5 m → nesne merkezi (0,0.1,0)
+        val pose = FloatArray(16).also { it[0] = 1f; it[5] = 1f; it[10] = 1f; it[15] = 1f; it[13] = 0.1f; it[14] = 0.5f }
+        oc.setCenterFrom(pose, 0.5f)
+        val c = oc.center!!
+        assertEquals(0f, c[2], 1e-5f); assertEquals(0.1f, c[1], 1e-5f)
+        // yatay bir tam tur (24 yön) → alt halka %100
+        for (k in 0 until 48) {
+            val a = 2 * Math.PI * k / 48
+            val p = FloatArray(16); p[12] = (0.5 * Math.sin(a)).toFloat(); p[13] = 0.15f; p[14] = (0.5 * Math.cos(a)).toFloat()
+            oc.add(p)
+        }
+        assertEquals(1f, oc.ringFraction(0), 1e-6f)
+        assertEquals(0f, oc.ringFraction(1), 1e-6f)
+        assertEquals(1f / 2.5f, oc.total(), 1e-6f)
+        // merkez bir kez kurulur
+        oc.setCenterFrom(pose, 1.0f); assertEquals(0f, oc.center!![2], 1e-5f)
+    }
 }

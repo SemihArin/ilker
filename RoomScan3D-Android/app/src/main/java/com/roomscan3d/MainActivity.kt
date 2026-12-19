@@ -71,7 +71,7 @@ class MainActivity : Activity() {
     }
 
     inner class Bridge {
-        @JavascriptInterface fun version(): String = "10.4"
+        @JavascriptInterface fun version(): String = "10.5"
 
         @JavascriptInterface fun startScan() = startScan("normal")
         /** mode: "normal" (ham derinlik) ya da "room" (sanal oda: yoğun derinlik + canlı oda takibi) */

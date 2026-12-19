@@ -44,7 +44,7 @@ for (const pre of prefixes) {
   for (const mode of modes) {
     const t0 = Date.now(), vol = new C.TSDFVolume({ voxel: 0.03, maxDepth: 5 });
     let fixMs = 0;
-    const opts = mode === "hybrid" ? { net, fix: "hybrid", threshold: process.env.TH ? +process.env.TH : undefined } : mode === "net" ? { net, fix: "net", threshold: process.env.TH ? +process.env.TH : undefined } : mode === "tuned" ? { fix: "rules", rules: tuned } : { fix: "rules" };
+    const opts = mode === "hybrid" ? { net, fix: "hybrid", threshold: process.env.TH ? +process.env.TH : undefined } : mode === "net" ? { net, fix: "net", threshold: process.env.TH ? +process.env.TH : undefined } : mode === "tuned" ? { fix: "rules", rules: tuned } : mode === "anchor" ? { fix: "rules", rules: { anchor: true, anchorCell: +(process.env.CELL || 20) } } : { fix: "rules" };
     for (const r of C.nativeFrames(buf, Object.assign({ fix: "none" }, {}))) {
       const f = r.frame; const t1 = Date.now(); C.fixDepth(f, opts); fixMs += Date.now() - t1;
       f.color = null; vol.integrate(f);
