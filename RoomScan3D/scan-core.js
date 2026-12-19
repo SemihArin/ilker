@@ -93,6 +93,8 @@
       this.minDepth = opts.minDepth || 0.25;
       this.maxDepth = opts.maxDepth || 4;
       this.edgeFilter = opts.edgeFilter !== false;
+      // Geliş açısına göre ağırlık: denendi (sentetik ve TUM), doğruluğu artırmadı → varsayılan kapalı (README)
+      this.angleWeight = opts.angleWeight === true;
       this.blocks = new Map();
       this.frames = 0;
       this.trajectory = []; // [x, z] — odadaki yürüyüş yolu (kat planı tohumları)
@@ -171,6 +173,47 @@
       const cx = M[12], cz = M[14], tl = this.trajectory[this.trajectory.length - 1];
       if (!tl || Math.hypot(tl[0] - cx, tl[1] - cz) > 0.25) this.trajectory.push([cx, cz]);
     }
+    // Piksel ağırlıkları (0–255; 0 = kullanma): kenar (uçan piksel) maskesi × geliş açısı ağırlığı.
+    // Geliş açısı: yüzey normali (komşu piksellerin 3B noktalarından) ile bakış ışını arasındaki açının kosinüsü.
+    // Yüzeye eğik bakan ölçüm hem daha gürültülü hem de voksellere yanlış dağılır; aynı yer başka bir açıdan
+    // daha dik görüldüğünde o ölçüm baskın gelir — farklı açılardan gelen görüşler modeli böyle düzeltir.
+    pixelWeights(f) {
+      const angle = this.angleWeight === true, edgeF = this.edgeFilter !== false;
+      if (!angle && !edgeF) return null;
+      const { depth, W, H, P, Tinv } = f, conf = f.conf || null, minConf = f.minConf ?? 40;
+      const pw = new Uint8Array(W * H);
+      const edge = edgeF ? edgeMask(depth, conf, W, H, minConf) : null;
+      let X = null;
+      if (angle) {
+        X = new Float32Array(W * H * 3); const p = [0, 0, 0];
+        for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+          const i = r * W + c, d = depth[i]; if (!(d > 0)) continue;
+          const u = (c + 0.5) / W, v = (r + 0.5) / H;
+          unprojectToView(P, Tinv[0] * u + Tinv[4] * v + Tinv[12], Tinv[1] * u + Tinv[5] * v + Tinv[13], d, p);
+          X[i * 3] = p[0]; X[i * 3 + 1] = p[1]; X[i * 3 + 2] = p[2];
+        }
+      }
+      const minW = this.minAngleWeight ?? 0.15;
+      for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+        const i = r * W + c;
+        if (edge && edge[i]) continue;
+        let w = 1;
+        if (angle && depth[i] > 0) {
+          // komşular: sağ/sol ve alt/üst (hangisi geçerliyse)
+          const cx = c + 1 < W && depth[i + 1] > 0 ? i + 1 : c > 0 && depth[i - 1] > 0 ? i - 1 : -1;
+          const cy = r + 1 < H && depth[i + W] > 0 ? i + W : r > 0 && depth[i - W] > 0 ? i - W : -1;
+          if (cx >= 0 && cy >= 0) {
+            const ax = X[cx * 3] - X[i * 3], ay = X[cx * 3 + 1] - X[i * 3 + 1], az = X[cx * 3 + 2] - X[i * 3 + 2];
+            const bx = X[cy * 3] - X[i * 3], by = X[cy * 3 + 1] - X[i * 3 + 1], bz = X[cy * 3 + 2] - X[i * 3 + 2];
+            const nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+            const nl = Math.hypot(nx, ny, nz), rl = Math.hypot(X[i * 3], X[i * 3 + 1], X[i * 3 + 2]);
+            if (nl > 0 && rl > 0) w = Math.max(minW, Math.abs(nx * X[i * 3] + ny * X[i * 3 + 1] + nz * X[i * 3 + 2]) / (nl * rl));
+          }
+        }
+        pw[i] = Math.max(1, Math.round(w * 255));
+      }
+      return pw;
+    }
     // Paralel füzyon planı: n parçanın her biri için bu karede güncellenecek blok listesi + ortak kenar maskesi
     planFrame(f, n) {
       const seen = new Set(), lists = Array.from({ length: n }, () => []);
@@ -178,8 +221,7 @@
         const k = key3(x, y, z); if (seen.has(k)) return; seen.add(k);
         lists[blockOwner(x, y, z, n)].push(x, y, z);
       });
-      const edge = this.edgeFilter !== false ? edgeMask(f.depth, f.conf || null, f.W, f.H, f.minConf ?? 40) : null;
-      return { lists: lists.map((l) => Int32Array.from(l)), edge };
+      return { lists: lists.map((l) => Int32Array.from(l)), pw: this.pixelWeights(f) };
     }
     integrate(f) {
       const { depth, W, H, T, Tinv, P, M } = f;
@@ -201,8 +243,8 @@
         if (b.stamp !== stamp) { b.stamp = stamp; touched.push(b); }
       });
       if (!this._dirty) this._dirty = new Set();
-      // 1b) Kenar (uçan piksel) maskesi
-      const edge = f.plan ? f.plan.edge : this.edgeFilter !== false ? edgeMask(depth, conf, W, H, minConf) : null;
+      // 1b) Piksel ağırlıkları: kenar (uçan piksel) maskesi ve geliş açısı
+      const pw = f.plan ? f.plan.pw : this.pixelWeights(f);
       // 2) Projektif TSDF güncellemesi: her vokseli derinlik görüntüsüne izdüşür
       const color = f.color, CW = f.CW, CH = f.CH, flip = !!f.colorFlip;
       const colorBand = tr * 0.6;
@@ -228,7 +270,8 @@
             const col = Math.floor(u * W), row = Math.floor(v * H);
             if (col < 0 || col >= W || row < 0 || row >= H) continue;
             const pi = row * W + col, d = depth[pi];
-            if (!(d > minD && d < maxD) || (edge && edge[pi])) continue;
+            const pwv = pw ? pw[pi] : 255;
+            if (!(d > minD && d < maxD) || pwv === 0) continue;
             // ARCore ham derinlik güveni (yalnızca yerel uygulamada; WebXR vermez): düşük güvenli ölçüm atılır, kalanı ağırlıklanır
             let cwt = 1;
             if (conf) { const q = conf[pi]; if (q < minConf) continue; cwt = q / 255; }
@@ -237,9 +280,12 @@
             const val = sdf >= tr ? 1 : sdf / tr;
             // ARCore derinlik hatası mesafeyle büyür → yakın ölçümler daha ağır
             const wm = Math.min(1, Math.max(0.1, 1.5 / (d * d))) * cwt;
+            // geliş açısı yalnızca ETKİYİ belirler (ortalamadaki pay); gözlem sayısı/güven (ağırlık) değişmez, böylece
+            // eğik görülen yerler (kapı pervazı, uzak zemin) eşiklerin altında kalıp modelden düşmez
+            const wa = wm * (pwv / 255);
             const i = (z * B + y) * B + x;
             const w0 = bw[i], nw = w0 + wm;
-            bt[i] = (bt[i] * w0 + val * wm) / nw;
+            bt[i] = (bt[i] * w0 + val * wa) / (w0 + wa);
             bw[i] = Math.min(nw, this.maxWeight);
             updated++;
             if (color && sdf < colorBand && sdf > -colorBand) {

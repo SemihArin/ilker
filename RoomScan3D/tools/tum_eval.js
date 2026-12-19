@@ -25,7 +25,7 @@ function pose(f) { // TUM (z yukarı, optik kamera) → WebXR (y yukarı, -z ile
   M[15] = 1; return M;
 }
 const voxel = +voxelArg || 0.03;
-const vol = new C.TSDFVolume({ voxel, maxDepth: 4, edgeFilter: process.env.EDGE !== "0" });
+const vol = new C.TSDFVolume({ voxel, maxDepth: 4, edgeFilter: process.env.EDGE !== "0", angleWeight: process.env.ANGLE === "1" });
 // İsteğe bağlı yapay sürüklenme (VIO benzeri): DRIFT="metre,derece" — sona doğru doğrusal artar + rastgele yürüyüş
 const [dT, dYaw] = (process.env.DRIFT || "0,0").split(",").map(Number);
 let seed = 11; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);

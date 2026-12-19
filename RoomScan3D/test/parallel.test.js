@@ -14,7 +14,7 @@ for (const N of [2, 3, 5]) {
   for (const r of recs) {
     let t = now(); one.integrate(Object.assign({}, r.frame)); tOne += now() - t;
     t = now(); const pl = main.planFrame(r.frame, N); main.addTrajectory(r.frame.M); tMain += now() - t;
-    sh.forEach((v, i) => { t = now(); v.integrate(Object.assign({}, r.frame, { plan: { blocks: pl.lists[i], edge: pl.edge } })); tSh[i] += now() - t; });
+    sh.forEach((v, i) => { t = now(); v.integrate(Object.assign({}, r.frame, { plan: { blocks: pl.lists[i], pw: pl.pw } })); tSh[i] += now() - t; });
   }
   for (const v of sh) main.importBlocks(v.exportBlocks());
   let diff = 0; for (const [k, x] of one.blocks) { const y = main.blocks.get(k); if (!y || !same(x.t, y.t) || !same(x.w, y.w) || !same(x.rgb, y.rgb)) diff++; }

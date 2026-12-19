@@ -33,7 +33,7 @@ function surfErr(mesh) {
 const area = (r) => (r.ok ? (r.rooms ? r.rooms.reduce((s, q) => s + q.area, 0) : r.area) : NaN);
 function run(name, track) {
   seed = 11 + name.length; // aynı senaryo → aynı titreşim
-  const vol = new C.TSDFVolume({ voxel: +process.env.TVOX || 0.04, maxDepth: 5 }), tk = track ? C.RoomTracker(vol) : null;
+  const vol = new C.TSDFVolume({ voxel: +process.env.TVOX || 0.04, maxDepth: 5, angleWeight: process.env.ANGLE === "1" }), tk = track ? C.RoomTracker(vol) : null;
   const perr = [], events = []; let t0 = Date.now();
   recs.forEach((r, k) => {
     const Ek = scenarios[name](k), f = Object.assign({}, r.frame, { M: C.mul4(Ek, r.frame.M) });

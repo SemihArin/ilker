@@ -91,6 +91,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private var frames = 0
     private val keys = JSONArray()
     private val policy = KeyframePolicy()
+    private val sharpGate = SharpGate()
     private val focus = FocusModel()
     @Volatile private var scanning = true
     @Volatile private var finishing = false
@@ -273,7 +274,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         if (!fd.isNaN()) sb.append(" → ${fmtM(fd)} (sapma ±${(focus.medRelErr * 100).roundToInt()}%, ${focus.samples} örnek)")
         else sb.append(" (kalibrasyon: ${focus.samples}/12 örnek)")
         if (room) sb.append("\nSanal oda: ${when (liveState) { "ok" -> "takipte"; "pending" -> "fark doğrulanıyor"; "lost" -> "KONUM KAYBOLDU"; "init" -> "oda kuruluyor"; else -> "hazırlanıyor" }} $liveInfo · ${cloud.size} nokta")
-        else sb.append("\n${cloud.size} nokta (kalıcı)")
+        else sb.append("\n${cloud.size} doğrulanmış nokta (${cloud.map.count - cloud.size} aday, ${cloud.map.removed} boşlukta kalan silindi)")
         hud.text = sb.toString()
         resumeBtn?.visibility = if (liveState == "lost" && liveLost > 25) android.view.View.VISIBLE else android.view.View.GONE
         warn.text = when {
@@ -311,14 +312,17 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
 
         val depthImg = try { frame.acquireRawDepthImage16Bits() } catch (e: NotYetAvailableException) { return }
         try {
-            if (depthImg.timestamp == lastDepthTs) return // bayat derinlik
+            // Yalnızca BU karede ölçülmüş taze derinlik: zaman damgası kareninkinden farklıysa ARCore eski derinliği
+            // telefonun hareketine göre yeniden izdüşürmüştür (ARCore Raw Depth belgesi) — hareket hâlinde
+            // yanlış yere düşen, havada asılı noktaların bir kaynağı.
+            if (depthImg.timestamp != frame.timestamp || depthImg.timestamp == lastDepthTs) return
             lastDepthTs = depthImg.timestamp
-            if (omega > 1.2f) return
+            if (omega > 2.0f) return // çok hızlı dönüş (~115°/sn): düşük güvenli pikseller zaten elenir
             // Hareketsizken aynı görüntüyü tekrar tekrar yazma: 2 cm, 2° ya da 0,25 sn
             lastRecPose?.let { lp ->
                 val (ang, _) = motion(lp, pose, 1.0)
                 val mv = kotlin.math.sqrt((pose[12] - lp[12]) * (pose[12] - lp[12]) + (pose[13] - lp[13]) * (pose[13] - lp[13]) + (pose[14] - lp[14]) * (pose[14] - lp[14]))
-                if (mv < 0.02f && ang < 0.035f && t - lastRecT < 0.25) return
+                if (mv < 0.02f && ang < 0.035f && t - lastRecT < 0.15) return
             }
             val confImg = try { frame.acquireRawDepthConfidenceImage() } catch (e: NotYetAvailableException) { return }
             val full = if (depthModeName == "automatic+raw") try { frame.acquireDepthImage16Bits() } catch (_: Exception) { null } else null
@@ -377,10 +381,13 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                     val o = (r * CW + c) * 3
                     rgb[o] = clamp(Y + 1.402f * V); rgb[o + 1] = clamp(Y - 0.344f * U - 0.714f * V); rgb[o + 2] = clamp(Y + 1.772f * U)
                 }
-                val afOk = afState < 0 || afState == 2 || afState == 4
+                // Fotoğraf: durmayı beklemeden her yeni bakış açısında; bulanıklık keskinlik kapısıyla elenir
+                val afOk = afState != 3 // etkin odak taraması sürmüyor
                 val lensOk = lensState <= 0
-                if (omega < 0.6f && afOk && lensOk && policy.isNovel(t, pose)) {
-                    val sharp = ImageOps.sharpness(y, iw, ih, yP.rowStride, yP.pixelStride)
+                val novel = omega < 1.0f && afOk && lensOk && policy.isNovel(t, pose)
+                if (!novel) sharpGate.reset()
+                val sharp = if (novel) ImageOps.sharpness(y, iw, ih, yP.rowStride, yP.pixelStride) else 0f
+                if (novel && sharpGate.offer(t, sharp)) {
                     val nv21 = ImageOps.toNV21(iw, ih, y, yP.rowStride, yP.pixelStride, u, v, uP.rowStride, uP.pixelStride)
                     policy.accept(t, pose)
                     val idx = keys.length() + 1
@@ -418,20 +425,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         }
         keyJob?.let { io.execute(it) }
 
-        // Ekrandaki nokta bulutu: 3 pikselde bir, dünya koordinatında; kalıcı (5 cm hücre başına bir nokta)
-        val step = 3; val pts = FloatArray((W / step + 1) * (H / step + 1) * 4); var n = 0
-        for (r in 0 until H step step) for (c in 0 until W step step) {
-            val i = r * W + c; val d = (depth[i].toInt() and 0xffff) / 1000f
-            if (d <= 0.2f || d > 5f) continue
-            val cf = (conf[i].toInt() and 255) / 255f
-            if (cf < 0.15f) continue
-            val xc = (c + 0.5f - cx) / fx * d; val yc = -(r + 0.5f - cy) / fy * d; val zc = -d
-            pts[n * 4] = pose[0] * xc + pose[4] * yc + pose[8] * zc + pose[12]
-            pts[n * 4 + 1] = pose[1] * xc + pose[5] * yc + pose[9] * zc + pose[13]
-            pts[n * 4 + 2] = pose[2] * xc + pose[6] * yc + pose[10] * zc + pose[14]
-            pts[n * 4 + 3] = cf; n++
-        }
-        cloud.add(pts, n)
+        // Ekrandaki noktalar: çok açıdan doğrulanan harita (havada asılı kalan ölçümler silinir; PointMap.kt)
+        cloud.map.observe(depth, conf, W, H, fx, fy, cx, cy, pose)
     }
 
     private fun clamp(v: Float): Byte = min(255f, max(0f, v)).toInt().toByte()

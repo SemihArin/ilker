@@ -183,8 +183,8 @@ object ImageOps {
 
 /** Anahtar kare seçimi: yavaş hareket, yeni bakış açısı. */
 class KeyframePolicy(
-    val minMove: Float = 0.20f, val minAngleCos: Float = 0.966f /* 15° */,
-    val minIntervalS: Double = 0.4, val maxKeys: Int = 400,
+    val minMove: Float = 0.12f, val minAngleCos: Float = 0.985f /* 10° */,
+    val minIntervalS: Double = 0.25, val maxKeys: Int = 500,
 ) {
     private val ps = ArrayList<FloatArray>()
     private val fs = ArrayList<FloatArray>()
@@ -208,6 +208,25 @@ class KeyframePolicy(
     fun accept(t: Double, pose: FloatArray) {
         ps.add(floatArrayOf(pose[12], pose[13], pose[14])); fs.add(floatArrayOf(-pose[8], -pose[9], -pose[10])); lastT = t
     }
+}
+
+/**
+ * Anahtar kare (fotoğraf) için keskinlik kapısı: kullanıcıdan durmasını beklemek yerine her yeni bakış açısında
+ * kare sunulur; son karelerin ortanca keskinliğinin %70'ine ulaşan kabul edilir. Bulanık kareler gelmeye devam
+ * ederse 0,8 sn sonra eşik %35'e iner (o bölge fotoğrafsız kalmasın).
+ */
+class SharpGate(private val window: Int = 31) {
+    private val hist = ArrayDeque<Float>()
+    private var since = -1.0
+    fun offer(t: Double, sharp: Float): Boolean {
+        if (since < 0) since = t
+        val med = if (hist.isEmpty()) Float.NaN else hist.sorted()[hist.size / 2]
+        hist.addLast(sharp); if (hist.size > window) hist.removeFirst()
+        val ok = med.isNaN() || sharp >= med * (if (t - since > 0.8) 0.35f else 0.7f)
+        if (ok) since = -1.0
+        return ok
+    }
+    fun reset() { since = -1.0 }
 }
 
 /** İki poz arası açısal hız (rad/s) ve doğrusal hız (m/s). */
@@ -247,6 +266,22 @@ class LongIntMap(capacity: Int) {
         used[i] = true; keys[i] = k; vals[i] = v; size++
     }
     fun clear() { java.util.Arrays.fill(used, false); size = 0 }
+    /** Anahtarı sil (doğrusal yoklamada geri kaydırmalı silme: mezar taşı bırakmaz). */
+    fun remove(k: Long): Boolean {
+        var i = slot(k)
+        while (used[i] && keys[i] != k) i = (i + 1) and (cap - 1)
+        if (!used[i]) return false
+        used[i] = false; size--
+        var j = (i + 1) and (cap - 1)
+        while (used[j]) {
+            val h = slot(keys[j])
+            // j'deki girdi, boşalan i'ye taşınabilir mi? (i, h..j döngüsel aralığının dışındaysa)
+            val between = if (i <= j) (h in (i + 1)..j) else (h > i || h <= j)
+            if (!between) { keys[i] = keys[j]; vals[i] = vals[j]; used[i] = true; used[j] = false; i = j }
+            j = (j + 1) and (cap - 1)
+        }
+        return true
+    }
     private fun grow() {
         val ok = keys; val ov = vals; val ou = used
         cap *= 2; keys = LongArray(cap); vals = IntArray(cap); used = BooleanArray(cap); size = 0

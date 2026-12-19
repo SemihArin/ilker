@@ -556,7 +556,7 @@ async function checkSupport() {
    AR TARAMA — ARCore derinliği + SLAM pozu → TSDF (işçide)
    ===================================================================== */
 const AR = {};
-const KEY_W = 320, KEY_MAX = 250; // anahtar kare genişliği (px) ve en çok sayısı
+const KEY_W = 320, KEY_MAX = 350; // anahtar kare genişliği (px) ve en çok sayısı
 async function requestARSession(overlay) {
   const base = {
     requiredFeatures: ["local", "depth-sensing"],
@@ -761,7 +761,8 @@ function onXRFrame(t, frame) {
     $("#arTrack").textContent = "Takip: " + (tracked ? "iyi" : "kayıp");
     if (!tracked) msg = "Takip kayboldu. Az önce taradığın yere dön";
     else if (omega > 1.2) msg = "Çok hızlı. Daha yavaş dön";
-    else if (AR.scanning && !AR.busy) {
+    // kayıt ancak çok hızlı dönüşte (> ~115°/sn) durur; uyarı daha erken çıkar ama tarama kesilmez
+    if (tracked && omega <= 2.0 && AR.scanning && !AR.busy) {
       // Derinlik → işçi (işçi meşgulse bu kare atlanır; AR akıcı kalır)
       let di = null;
       try { di = frame.getDepthInformation(view); } catch {}
@@ -778,10 +779,11 @@ function onXRFrame(t, frame) {
             P: Float32Array.from(view.projectionMatrix), M: Float32Array.from(view.transform.matrix), Minv: Float32Array.from(view.transform.inverse.matrix),
             color, CW, CH, colorFlip: settings.flip, t: t / 1000,
           };
-          // Anahtar kare: yavaş hareket, yeni bakış açısı (konum ≥ 20 cm ya da yön ≥ 15°), en az 0,4 sn arayla
-          if (color && omega < 0.6 && AR.keys.length < KEY_MAX && t - AR.lastKeyT > 400) {
+          // Anahtar kare: durmayı beklemeden her yeni bakış açısında (konum ≥ 12 cm ya da yön ≥ 10°), en az 0,25 sn arayla.
+          // Bulanık kareler işçide keskinliğe göre düşük ağırlık alır.
+          if (color && omega < 1.0 && AR.keys.length < KEY_MAX && t - AR.lastKeyT > 250) {
             const M = f.M, p = [M[12], M[13], M[14]], fw = [-M[8], -M[9], -M[10]];
-            const novel = AR.keys.every((k) => Math.hypot(p[0] - k.p[0], p[1] - k.p[1], p[2] - k.p[2]) > 0.2 || fw[0] * k.f[0] + fw[1] * k.f[1] + fw[2] * k.f[2] < 0.966);
+            const novel = AR.keys.every((k) => Math.hypot(p[0] - k.p[0], p[1] - k.p[1], p[2] - k.p[2]) > 0.12 || fw[0] * k.f[0] + fw[1] * k.f[1] + fw[2] * k.f[2] < 0.985);
             if (novel) {
               const KW = KEY_W, KH = Math.round((KEY_W * vp.height) / vp.width), img = readCamera(view, KW, KH);
               if (img) {

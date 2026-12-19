@@ -64,67 +64,54 @@ class BackgroundRenderer {
 }
 
 /**
- * Taranan noktalar KALICI tutulur: dünya 5 cm'lik hücrelere bölünür, her hücrede tek nokta (en güvenilir ölçüm).
- * Böylece eski bölgeler unutulmaz; kullanıcı neresi tarandı, neresi eksik görür. Renk güvene göre
- * (yeşil: güvenilir, turuncu: düşük güven).
+ * Ekrandaki noktalar: [PointMap] (çok açıdan doğrulanan, boşlukta asılı kalanları silinen harita).
+ * Veri GPU tamponunda (VBO) durur; yalnızca değişen aralık yüklenir. Gizli noktalar (kalite < 0) kırpma alanı dışına atılır.
+ * Renk: turuncu = iki konumdan doğrulandı, yeşil = beş ve daha fazla konumdan.
  */
-class PointCloudRenderer(private val capacity: Int = 250000, private val cell: Float = 0.05f) {
+class PointCloudRenderer(val map: PointMap = PointMap()) {
     private var prog = 0
-    private val buf = floats(capacity * 4) // x, y, z, güven(0–1)
-    private val slot = LongIntMap(capacity)
-    private var count = 0
-    // GPU tamponu (VBO): her karede 250 bin noktanın hepsini yeniden göndermek yerine yalnızca değişen aralık yüklenir
+    private val buf = floats(map.capacity * 4)
     private var vbo = 0
-    private var dirtyLo = Int.MAX_VALUE
-    private var dirtyHi = -1
     private var aLoc = -1; private var mLoc = -1; private var sLoc = -1
+    private var drawn = 0
 
     fun create() {
         prog = program(
-            "attribute vec4 a; uniform mat4 m; uniform float s; varying float c; void main(){ gl_Position=m*vec4(a.xyz,1.); gl_PointSize=s/max(gl_Position.w,.3); c=a.w; }",
+            "attribute vec4 a; uniform mat4 m; uniform float s; varying float c; void main(){ c=a.w; if(a.w<0.){ gl_Position=vec4(2.,2.,2.,1.); gl_PointSize=1.; return; } gl_Position=m*vec4(a.xyz,1.); gl_PointSize=s/max(gl_Position.w,.3); }",
             "precision mediump float; varying float c; void main(){ vec2 d=gl_PointCoord-.5; if(dot(d,d)>.25) discard; gl_FragColor=vec4(mix(vec3(1.,.55,.1),vec3(.2,1.,.55),c),.85); }")
         aLoc = GLES20.glGetAttribLocation(prog, "a"); mLoc = GLES20.glGetUniformLocation(prog, "m"); sLoc = GLES20.glGetUniformLocation(prog, "s")
         val ids = IntArray(1); GLES20.glGenBuffers(1, ids, 0); vbo = ids[0]
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo)
-        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, capacity * 16, null, GLES20.GL_DYNAMIC_DRAW)
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, map.capacity * 16, null, GLES20.GL_DYNAMIC_DRAW)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
-        dirtyLo = 0; dirtyHi = count // yüzey yeniden kurulduysa mevcut noktalar yeniden yüklenir
+        uploadAll = true // yüzey yeniden kurulduysa her şey yeniden yüklenir
     }
+    private var uploadAll = false
 
-    private fun key(x: Float, y: Float, z: Float): Long {
-        val ix = kotlin.math.floor(x / cell).toLong() + 1_000_000; val iy = kotlin.math.floor(y / cell).toLong() + 1_000_000; val iz = kotlin.math.floor(z / cell).toLong() + 1_000_000
-        return (ix shl 42) or (iy shl 21) or iz
-    }
-
-    private fun mark(i: Int) { if (i < dirtyLo) dirtyLo = i; if (i + 1 > dirtyHi) dirtyHi = i + 1 }
-
-    fun add(xyzc: FloatArray, n: Int) {
-        for (i in 0 until n) {
-            val x = xyzc[i * 4]; val y = xyzc[i * 4 + 1]; val z = xyzc[i * 4 + 2]; val c = xyzc[i * 4 + 3]
-            val k = key(x, y, z)
-            val s = slot.get(k)
-            if (s >= 0) { if (buf.get(s * 4 + 3) < c) { buf.put(s * 4, x); buf.put(s * 4 + 1, y); buf.put(s * 4 + 2, z); buf.put(s * 4 + 3, c); mark(s) } }
-            else if (count < capacity) { slot.put(k, count); buf.position(count * 4); buf.put(xyzc, i * 4, 4); mark(count); count++ }
-        }
-    }
-
-    val size: Int get() = count
-    fun clear() { count = 0; slot.clear(); dirtyLo = Int.MAX_VALUE; dirtyHi = -1 }
+    /** Gösterilen (doğrulanmış) nokta sayısı. */
+    val size: Int get() = map.visible
+    fun clear() { map.clear(); drawn = 0 }
 
     fun draw(mvp: FloatArray, size: Float) {
-        if (count == 0 || vbo == 0) return
+        if (vbo == 0) return
+        val n = map.count
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo)
-        if (dirtyHi > dirtyLo) {
-            buf.position(dirtyLo * 4)
-            GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, dirtyLo * 16, (dirtyHi - dirtyLo) * 16, buf)
-            dirtyLo = Int.MAX_VALUE; dirtyHi = -1
+        var lo = map.dirtyLo; var hi = map.dirtyHi
+        if (uploadAll) { lo = 0; hi = n; uploadAll = false }
+        if (hi > lo) {
+            hi = minOf(hi, map.capacity)
+            buf.position(lo * 4); buf.put(map.xyzc, lo * 4, (hi - lo) * 4); buf.position(lo * 4)
+            GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, lo * 16, (hi - lo) * 16, buf)
         }
+        map.clean()
+        drawn = n
+        if (n == 0) { GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0); return }
         GLES20.glEnable(GLES20.GL_BLEND); GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         GLES20.glUseProgram(prog)
         GLES20.glUniformMatrix4fv(mLoc, 1, false, mvp, 0)
         GLES20.glUniform1f(sLoc, size)
         GLES20.glEnableVertexAttribArray(aLoc); GLES20.glVertexAttribPointer(aLoc, 4, GLES20.GL_FLOAT, false, 0, 0)
-        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, count)
+        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, n)
         GLES20.glDisableVertexAttribArray(aLoc)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         GLES20.glDisable(GLES20.GL_BLEND)

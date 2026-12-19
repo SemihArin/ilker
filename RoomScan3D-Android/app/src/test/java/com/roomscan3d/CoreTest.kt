@@ -114,4 +114,106 @@ class CoreTest {
         assertEquals(ref.size, m.size)
         m.clear(); assertEquals(0, m.size); assertEquals(-1, m.get(ref.keys.first()))
     }
+
+    @Test fun longIntMapRemoveKeepsOthersReachable() {
+        val m = LongIntMap(8); val ref = HashMap<Long, Int>(); val rnd = Random(9)
+        repeat(30000) {
+            val k = rnd.nextLong(0, 3000)
+            when (rnd.nextInt(3)) {
+                0 -> { m.put(k, it); ref[k] = it }
+                1 -> assertEquals(ref.remove(k) != null, m.remove(k))
+                else -> assertEquals(ref[k] ?: -1, m.get(k))
+            }
+        }
+        assertEquals(ref.size, m.size)
+        for ((k, v) in ref) assertEquals(v, m.get(k))
+    }
+
+    /** Duvar iki farklı konumdan görülünce doğrulanır; tek karede görünen "havada asılı" leke silinir. */
+    @Test fun pointMapConfirmsWallAndCarvesFloatingBlob() {
+        val W = 40; val H = 30; val f = 30f; val cx = 20f; val cy = 15f
+        fun frame(blob: Boolean): Pair<ShortArray, ByteArray> {
+            val d = ShortArray(W * H) { 2000 }; val c = ByteArray(W * H) { 255.toByte() }
+            if (blob) for (r in 12..16) for (cc in 18..22) d[r * W + cc] = 1000
+            return d to c
+        }
+        fun pose(x: Float) = floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, x, 0f, 0f, 1f)
+        val pm = PointMap(capacity = 20000)
+        val (d1, c1) = frame(true); pm.observe(d1, c1, W, H, f, f, cx, cy, pose(0f), step = 1)
+        assertEquals("tek görüşte hiçbir nokta gösterilmez", 0, pm.visible)
+        val blobCount = pm.count
+        val (d2, c2) = frame(false)
+        pm.observe(d2, c2, W, H, f, f, cx, cy, pose(0.10f), step = 1)
+        assertTrue("duvar ikinci konumdan doğrulanır", pm.visible > 0)
+        pm.observe(d2, c2, W, H, f, f, cx, cy, pose(0.20f), step = 1)
+        assertTrue("leke silinir", pm.removed > 0)
+        // gösterilen her nokta duvarda (z ≈ −2) olmalı, lekede (z ≈ −1) değil
+        for (i in 0 until pm.count) if (pm.xyzc[i * 4 + 3] >= 0) assertTrue(kotlin.math.abs(pm.xyzc[i * 4 + 2] + 2f) < 0.06f)
+        for (i in 0 until pm.count) assertTrue("lekeden aday kalmamalı", kotlin.math.abs(pm.xyzc[i * 4 + 2] + 1f) > 0.2f)
+        assertTrue(blobCount > 0)
+    }
+
+    /** Aynı yerden tekrar tekrar bakmak doğrulama sayılmaz (kenar pikselleri de böyle doğrulanamaz). */
+    @Test fun pointMapNeedsNewViewpoint() {
+        val W = 40; val H = 30
+        val d = ShortArray(W * H) { 2000 }; val c = ByteArray(W * H) { 255.toByte() }
+        val p = floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f)
+        val pm = PointMap(capacity = 20000)
+        repeat(10) { pm.observe(d, c, W, H, 30f, 30f, 20f, 15f, p, step = 2) }
+        assertEquals(0, pm.visible)
+    }
+
+    @Test fun sharpGateRejectsBlurButNeverStarves() {
+        val g = SharpGate()
+        assertTrue(g.offer(0.0, 100f))                // ilk kare: ölçü yok, kabul
+        assertTrue(g.offer(0.3, 95f))                 // ortancaya yakın: kabul
+        assertFalse(g.offer(0.6, 40f))                // bulanık: ret
+        assertFalse(g.offer(0.9, 45f))                // hâlâ 0,8 sn dolmadı
+        assertTrue(g.offer(1.5, 45f))                 // 0,8 sn sonra eşik düşer: bölge fotoğrafsız kalmaz
+    }
+
+    /**
+     * Sentetik oda (4 × 3 × 2,5 m kutu), elde gezdirilen telefon: derinliğin %3'ü "uçan" hatalı ölçüm
+     * (gerçek mesafenin %30–90'ı), ±1 cm gürültü. Eski yöntem (her ölçüm kalıcı) ile doğrulanan harita karşılaştırılır.
+     */
+    @Test fun pointMapRemovesFloatingPointsInRoom() {
+        val W = 160; val H = 120; val f = 120f; val cx = 80f; val cy = 60f
+        val rnd = Random(5)
+        val lo = floatArrayOf(-2f, 0f, -1.5f); val hi = floatArrayOf(2f, 2.5f, 1.5f)
+        fun wallDist(x: Float, y: Float, z: Float) = minOf(minOf(x - lo[0], hi[0] - x), minOf(y - lo[1], hi[1] - y), minOf(z - lo[2], hi[2] - z))
+        val pm = PointMap(capacity = 250000)
+        val naive = HashMap<Long, FloatArray>()
+        for (k in 0 until 120) {
+            val yaw = k * 0.05f; val px = 0.6f * kotlin.math.sin(k * 0.07f); val pz = 0.4f * kotlin.math.cos(k * 0.05f); val py = 1.4f
+            val cs = kotlin.math.cos(yaw); val sn = kotlin.math.sin(yaw)
+            // kamera→dünya: Y ekseni etrafında dönüş (sütun öncelikli), kamera −z'ye bakar
+            val pose = floatArrayOf(cs, 0f, -sn, 0f, 0f, 1f, 0f, 0f, sn, 0f, cs, 0f, px, py, pz, 1f)
+            val depth = ShortArray(W * H); val conf = ByteArray(W * H) { 255.toByte() }
+            for (r in 0 until H) for (c in 0 until W) {
+                val dx = (c + 0.5f - cx) / f; val dy = -(r + 0.5f - cy) / f; val dz = -1f
+                val wx = cs * dx + sn * dz; val wy = dy; val wz = -sn * dx + cs * dz
+                var t = Float.MAX_VALUE
+                for ((o, d, l, h) in listOf(arrayOf(px, wx, lo[0], hi[0]), arrayOf(py, wy, lo[1], hi[1]), arrayOf(pz, wz, lo[2], hi[2]))) {
+                    if (d > 1e-6f) t = minOf(t, (h - o) / d) else if (d < -1e-6f) t = minOf(t, (l - o) / d)
+                }
+                var dd = t * 1f + (rnd.nextFloat() - 0.5f) * 0.02f // derinlik = −z_kamera = t (ışın z bileşeni −1)
+                if (rnd.nextFloat() < 0.03f) dd *= 0.3f + 0.6f * rnd.nextFloat() // uçan / hatalı ölçüm
+                if (dd in 0.25f..5f) depth[r * W + c] = (dd * 1000).toInt().toShort()
+            }
+            pm.observe(depth, conf, W, H, f, f, cx, cy, pose)
+            for (r in 0 until H step 3) for (c in 0 until W step 3) {
+                val d = (depth[r * W + c].toInt() and 0xffff) / 1000f; if (d <= 0f) continue
+                val xc = (c + 0.5f - cx) / f * d; val yc = -(r + 0.5f - cy) / f * d; val zc = -d
+                val x = cs * xc + sn * zc + px; val y = yc + py; val z = -sn * xc + cs * zc + pz
+                naive[((x / 0.05f).toInt().toLong() shl 40) or ((y / 0.05f).toInt().toLong() shl 20) or (z / 0.05f).toInt().toLong()] = floatArrayOf(x, y, z)
+            }
+        }
+        val naiveFloat = naive.values.count { wallDist(it[0], it[1], it[2]) > 0.10f }
+        var vis = 0; var floating = 0
+        for (i in 0 until pm.count) if (pm.xyzc[i * 4 + 3] >= 0) { vis++; if (wallDist(pm.xyzc[i * 4], pm.xyzc[i * 4 + 1], pm.xyzc[i * 4 + 2]) > 0.10f) floating++ }
+        println("Eski yöntem: ${naive.size} nokta, havada ${naiveFloat} (%${"%.1f".format(100.0 * naiveFloat / naive.size)}); doğrulanan harita: $vis nokta, havada $floating (%${"%.2f".format(100.0 * floating / maxOf(1, vis))}), silinen ${pm.removed}")
+        assertTrue("eski yöntemde havada çok nokta olmalı (deneyin anlamı)", naiveFloat > naive.size / 20)
+        assertTrue("doğrulanan haritada havada nokta %1'in altında", floating * 100 < vis)
+        assertTrue("duvarların çoğu gösterilmeli", vis > naive.size - naiveFloat - (naive.size / 3))
+    }
 }

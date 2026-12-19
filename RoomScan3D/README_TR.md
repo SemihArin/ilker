@@ -154,6 +154,27 @@ modelin içinde ayrıca takip edilir: her kare, ARCore'un konumuyla modele işle
 düzeltilebilir (yavaş kayma satırı bu yüzden yalnızca kısmen iyileşiyor). Telefonun yeniden bulunması için
 haritalanmış duvarların görünmesi gerekir. Gerçek bir telefonda henüz denenmedi.
 
+## Kesintisiz tarama ve çok açıdan doğrulanan noktalar (v10)
+
+- **Havada asılı nokta yok:** yerel uygulamanın kamera üstündeki noktaları artık her ölçümü kalıcı tutmuyor
+  (`PointMap.kt`). Her nokta aday olarak başlar; aynı yüzey **en az 5 cm öteden** (ya da yerinde dönerken
+  görüntünün çeyreği kadar kaymış hâlde) yeniden ölçülünce gösterilir. Kamera bir noktanın arkasını ölçüyorsa
+  (3×3 komşulukta her şey daha uzaktaysa) nokta boşlukta asılı demektir: gizlenir, iki çelişkide silinir.
+  Gösterilen konum hücreye düşen tüm ölçümlerin ortalamasıdır; farklı açılar birbirini düzeltir. Kenar
+  ("uçan") pikseller ve ARCore'un tahminle doldurduğu derinlik noktaya dönüşmez. Renk: turuncu = 2 konumdan,
+  yeşil = 5+ konumdan doğrulandı. Sentetik odada (derinliğin %3'ü hatalı): eski yöntemde noktaların %23'ü
+  duvardan 10 cm'den uzakta, yeni haritada %0.
+- **Yalnızca taze derinlik:** ARCore, yeni derinlik hesaplamadığı karelerde eskisini telefonun hareketine göre
+  yeniden izdüşürür. Artık yalnızca zaman damgası kareninkiyle aynı olan (o karede ölçülmüş) derinlik kaydedilir.
+- **Durmadan kayıt:** derinlik kaydı yalnızca çok hızlı dönüşte (> ~115°/sn) durur (önce 70°/sn); "çok hızlı"
+  uyarısı yine 70°/sn'de çıkar. Hareketsizken kare aralığı 0,25 → 0,15 sn.
+- **Durmadan fotoğraf:** anahtar kare artık telefonun yavaşlamasını ve odağın oturmasını beklemiyor: her yeni bakış
+  açısında (12 cm ya da 10°; önce 20 cm / 15°) sunulur, son karelerin ortanca keskinliğinin %70'ine ulaşan alınır;
+  bulanık kareler sürerse 0,8 sn sonra eşik düşer. En çok 500 foto (tarayıcıda 350).
+- **Denenip varsayılan kapatılan:** TSDF'de geliş açısına göre ağırlık (eğik görülen ölçüm daha az etkili). Sentetik
+  sahnede ya oda ayrımını bozdu (kapı eğik görüldüğü için) ya da yüzey hatasını artırdı (%90'lık dilim 16 → 21 mm);
+  gerçek TUM kaydında fark yok. `angleWeight: true` ile açılabilir.
+
 ## Optimizasyonlar (v9)
 
 Ölçümler `tools/bench.js` ile (sentetik iki odalı kayıt, 240 kare, 160×120 derinlik, 3 cm voksel; bu

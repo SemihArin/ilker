@@ -14,7 +14,7 @@ function fuse(f) {
   const pl = vol.planFrame(f, shards.length), g = Object.assign({}, f);
   delete g.key; // anahtar kare (JPEG) yalnızca burada gerekir
   let nb = 0;
-  shards.forEach((s, i) => { g.plan = { blocks: pl.lists[i], edge: pl.edge }; nb += pl.lists[i].length / 3; s.port.postMessage({ type: "frame", frame: g }); s.out++; });
+  shards.forEach((s, i) => { g.plan = { blocks: pl.lists[i], pw: pl.pw }; nb += pl.lists[i].length / 3; s.port.postMessage({ type: "frame", frame: g }); s.out++; });
   vol.frames++; vol.addTrajectory(f.M);
   return { blocks: nb };
 }
