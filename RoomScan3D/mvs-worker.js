@@ -1,6 +1,6 @@
 // RoomScan 3D — nesne modu işçisi: fotoğraflardan ayrıntılı 3D model (mvs.js).
 // İki rol: "ana" (konum düzeltme, birleştirme, renk) ve "yardımcı" (derinlik haritası hesaplar; ana işçi MessagePort ile iş dağıtır).
-if (typeof ScanCore === "undefined") { importScripts("scan-core.js", "mvs.js"); } // yerel uygulamada işçi tek parça kurulur (bu satır silinir)
+if (typeof ScanCore === "undefined") { importScripts("scan-core.js", "mvs.js", "sfm.js"); } // yerel uygulamada işçi tek parça kurulur (bu satır silinir)
 const post = (m, t) => self.postMessage(m, t || []);
 let helperV = null;
 
@@ -73,5 +73,12 @@ async function runMain(m) {
 self.onmessage = (e) => {
   const m = e.data;
   if (m.type === "helper") { serveHelper(m.port, m.opts || {}); return; }
+  if (m.type === "sfm") { // ARCore'suz kayıt: fotoğraf konumları yalnızca kimlikli noktalardan
+    try {
+      const r = SFM.solve(m.views, m.tracks, Object.assign({}, m.opts, { progress: (msg, f) => post({ type: "progress", msg, f }) }));
+      post({ type: "sfm", r: Object.assign({}, r, { poses: r.poses.map((M) => (M ? Array.from(M) : null)), points: undefined, idTracks: undefined }) });
+    } catch (err) { post({ type: "error", error: String(err && err.stack || err) }); }
+    return;
+  }
   if (m.type === "start") runMain(m).catch((err) => post({ type: "error", error: String(err && err.stack || err) }));
 };

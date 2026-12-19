@@ -255,6 +255,19 @@ ve makro lens yetenek ekranında görünür ama taramaya katılmaz.
 Kurulum: APK'yı telefona kopyalayıp aç ("bilinmeyen kaynaklar" izni gerekir). Play Store'dan
 **Google Play Services for AR** kurulu olmalı. Redmi Note 12 Pro, ARCore Depth API listesinde yer alıyor.
 
+## ARCore'suz tarama: "Kamerayla tara" (v12)
+
+ARCore kullanmayan ikinci bir yöntem. Telefonun kamerası doğrudan (Camera2) açılır; konum telefonda hesaplanmaz.
+
+- **Kayıt (telefon):** her karede kimlikli noktalar izlenir (KLT). Noktalar son fotoğraftan bu yana görüntü genişliğinin %4,5'i kadar kayınca ya da çoğu kaybolunca yeni fotoğraf alınır; hızlı dönüşte (jiroskop) ve odak oynarken beklenir, bulanık kareler keskinlik kapısıyla elenir. Her fotoğrafla birlikte noktaların piksel yerleri, merceğin odak mesafesi ve yerçekimi yönü (kamera çerçevesinde) kaydedilir. Görüntü sabitleme ve bozulma düzeltmesi kapatılır ki mercek parametreleri sabit kalsın; iç parametreler `LENS_INTRINSIC_CALIBRATION`'dan alınır.
+- **Konum (web, `sfm.js`):** hareketten yapı. En geniş açılı iki fotoğraftan 8 nokta yöntemi + RANSAC ile başlanır, diğer fotoğraflar bilinen noktalara göre (PnP) yerleştirilir, yeni noktalar üçgenlenir, ara ara ve sonda tüm kameralar ve noktalar birlikte ayarlanır (mvs.js `jointBA`).
+- **Yukarı yön:** yerçekimi sensöründen (tutarsızsa en büyük düzlemden). **Ölçek:** görüntü merkezindeki noktaların uzaklığı ile odak mesafesinin oranı (kalibre ya da yaklaşık kalibre mercekte). Mercek kalibre değilse ölçek bilinmez; sonuç ekranındaki "Ölçeği düzelt" ile gerçek yükseklik girilerek düzeltilir.
+- **Model:** konumlar çözüldükten sonra nesne modundaki hat aynen çalışır (fotoğraflardan derinlik haritaları, tutarlılık, model, masadan ayırma).
+
+Sentetik test (60 fotoğraf, konum verilmedi, odak mesafesine %10 gürültü): 60/60 fotoğraf yerleşti, göreli açı hatası 0,000°, yukarı yön hatası 0,08°, ölçek hatası %3,1; model yüzeyi (ölçek düzeltilip hizalandıktan sonra) medyan 0,62 mm. Tarayıcıda JPEG'lerle uçtan uca: yükseklik 22,8 cm (gerçek 22), elle düzeltmeden sonra medyan 1,0 mm. Gerçek telefonda denenmedi; gerçek mercekte odak mesafesi sapması %10–20 olabilir.
+
+Sınırlar: dokusuz, parlak ya da tekrarlayan desenli yüzeylerde nokta izlenemez. Yalnızca dönerek (yer değiştirmeden) çekilen fotoğraflardan konum çözülemez: nesnenin çevresinde yürüyerek ya da yana kayarak çek. Genişlik/derinlik eksenleri yatayda keyfî döner; yükseklik masadan ölçülür.
+
 ## Sanal oda modu (v8)
 
 Ana ekrandaki **"Sanal oda modu"** düğmesiyle açılır (yerel uygulamada ve WebXR'da). Normal taramada telefonun konumu
@@ -415,6 +428,7 @@ node server.js        # → https://TELEFON_IP:8080
 - `index.html`: arayüz, WebXR döngüsü, mesh görüntüleyici
 - `room-view.js`, `live.html`: sanal oda modunun canlı maketi (WebXR'da ve yerel uygulamanın küçük penceresinde)
 - `mvs.js`, `mvs-worker.js`: nesne modu (fotoğraf konumu düzeltme, derinlik haritaları, birleştirme, renk; çok iş parçacıklı)
+- `sfm.js`: ARCore'suz tarama için hareketten yapı (8 nokta + RANSAC, PnP, ortak demet ayarı; yukarı yön yerçekiminden, ölçek odaktan)
 - `tsdf-worker.js`: sanal oda takibi (`RoomTracker`), TSDF füzyonu, mesh çıkarımı, anahtar kareler ve splat üretimi (Web Worker)
 - `scan-core.js`: TSDF, Surface Nets, oda analizi, temiz model, splatlar, PLY/OBJ/SVG/DXF/3DGS/COLMAP/ZIP (tarayıcı, Worker ve Node'da ortak)
 - `server.js`: bağımlılıksız sunucu (`/api/scan`, `/api/scans`, `/api/capture`, isteğe bağlı HTTPS)

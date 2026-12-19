@@ -598,18 +598,18 @@
   // Ortak demet ayarı: tüm kameralar ve noktalar aynı anda (Levenberg–Marquardt, Schur tamamlayıcısı).
   // Tek tek kamera düzeltmesi uzun zincirlerde kaymayı dağıtamaz; ortak çözüm hatayı tüm yola yayar.
   function jointBA(V, T, M0, sig, huber, iters, lam0) {
-    const nv = V.length, nc = nv * 6, wr = 1 / (sig.R * sig.R), wt = 1 / (sig.T * sig.T);
+    const nv = V.length, nc = nv * 6, wr = 1 / (sig.R * sig.R), wt = 1 / (sig.T * sig.T), kw = (vi) => (sig.w ? sig.w[vi] : 1); // sig.w: görüş başına öncül ağırlığı
     const priorRes = (vi, M) => { const D = C.mul4(C.invertRigid(M0[vi]), M); return [(D[6] - D[9]) / 2, (D[8] - D[2]) / 2, (D[1] - D[4]) / 2, D[12], D[13], D[14]]; };
     const cost = () => {
       let c = 0;
       for (const t of T) for (const o of t.obs) { const v = V[o.i], p = project(v.Minv, v, t.X); if (!p) { c += huber * 20; continue; } const e = Math.hypot(p[0] - o.u, p[1] - o.v); c += e < huber ? e * e : huber * (2 * e - huber); }
-      for (let vi = 0; vi < nv; vi++) { const d = priorRes(vi, V[vi].M); c += wr * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) + wt * (d[3] * d[3] + d[4] * d[4] + d[5] * d[5]); }
+      for (let vi = 0; vi < nv; vi++) { const d = priorRes(vi, V[vi].M); c += kw(vi) * (wr * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) + wt * (d[3] * d[3] + d[4] * d[4] + d[5] * d[5])); }
       return c;
     };
     let lam = lam0 ?? 1e-3, cur = cost(), accepted = 0;
     for (let it = 0; it < iters; it++) {
       const S = new Float64Array(nc * nc), g = new Float64Array(nc), info = [];
-      for (let vi = 0; vi < nv; vi++) { const d = priorRes(vi, V[vi].M); for (let a = 0; a < 3; a++) { S[(vi * 6 + a) * nc + vi * 6 + a] += wr; g[vi * 6 + a] -= wr * d[a]; S[(vi * 6 + 3 + a) * nc + vi * 6 + 3 + a] += wt; g[vi * 6 + 3 + a] -= wt * d[3 + a]; } }
+      for (let vi = 0; vi < nv; vi++) { const d = priorRes(vi, V[vi].M), k = kw(vi), r1 = wr * k, t1 = wt * k; for (let a = 0; a < 3; a++) { S[(vi * 6 + a) * nc + vi * 6 + a] += r1; g[vi * 6 + a] -= r1 * d[a]; S[(vi * 6 + 3 + a) * nc + vi * 6 + 3 + a] += t1; g[vi * 6 + 3 + a] -= t1 * d[3 + a]; } }
       for (const t of T) {
         const Hpp = [0, 0, 0, 0, 0, 0, 0, 0, 0], gp = [0, 0, 0], blocks = [];
         for (const o of t.obs) {
@@ -971,5 +971,5 @@
     return L.join("\n") + "\n";
   }
 
-  return { stages, segmentObject, depthMapJob, reliefOf, setPose, objectBounds, makeView, pickNeighbors, depthMap, filterConsistent, reconstruct, refinePose, bundleAdjust, harris, lkRefine, lkAffine, predictAffine, colorize, toOBJ, boxSum };
+  return { stages, segmentObject, jointBA, project, triangulate2, depthMapJob, reliefOf, setPose, objectBounds, makeView, pickNeighbors, depthMap, filterConsistent, reconstruct, refinePose, bundleAdjust, harris, lkRefine, lkAffine, predictAffine, colorize, toOBJ, boxSum };
 });

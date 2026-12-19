@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-feature android:name="android.hardware.camera.ar" android:required="true" />
+    <uses-feature android:name="android.hardware.camera.ar" android:required="false" />
     <uses-feature android:glEsVersion="0x00020000" android:required="true" />
     <application
         android:label="RoomScan 3D"
         android:icon="@android:drawable/ic_menu_camera"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:largeHeap="true">
-        <meta-data android:name="com.google.ar.core" android:value="required" />
+        <!-- ARCore isteğe bağlı: "Kamerayla tara (ARCore'suz)" modu ARCore olmadan da çalışır -->
+        <meta-data android:name="com.google.ar.core" android:value="optional" />
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
@@ -17,6 +18,9 @@
             </intent-filter>
         </activity>
         <activity android:name=".ScanActivity" android:exported="false"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize" />
+        <activity android:name=".CamScanActivity" android:exported="false"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize" />
     </application>

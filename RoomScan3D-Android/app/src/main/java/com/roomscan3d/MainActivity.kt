@@ -71,12 +71,14 @@ class MainActivity : Activity() {
     }
 
     inner class Bridge {
-        @JavascriptInterface fun version(): String = "11.1"
+        @JavascriptInterface fun version(): String = "12.0"
 
         @JavascriptInterface fun startScan() = startScan("normal")
         /** mode: "normal" (ham derinlik) ya da "room" (sanal oda: yoğun derinlik + canlı oda takibi) */
         @JavascriptInterface fun startScan(mode: String) {
-            runOnUiThread { @Suppress("DEPRECATION") startActivityForResult(Intent(this@MainActivity, ScanActivity::class.java).putExtra("mode", mode), 7) }
+            // "sfm": ARCore'suz tarama (Camera2 + sensörler); diğerleri ARCore
+            val cls = if (mode == "sfm") CamScanActivity::class.java else ScanActivity::class.java
+            runOnUiThread { @Suppress("DEPRECATION") startActivityForResult(Intent(this@MainActivity, cls).putExtra("mode", mode), 7) }
         }
 
         @JavascriptInterface fun capabilities(): String {
