@@ -71,6 +71,12 @@ class CamScanActivity : Activity(), SensorEventListener {
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
+    private var request: CaptureRequest.Builder? = null
+    private var captureCb: CameraCaptureSession.CaptureCallback? = null
+    private var hasFlash = false
+    private var distortion = "none"
+
+    @Volatile private var torch = false
 
     private var camId = ""
     private var sensorOrientation = 90
@@ -119,6 +125,7 @@ class CamScanActivity : Activity(), SensorEventListener {
         root.addView(top, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(12, 12, 12, 48) }
         pauseBtn = Button(this).apply { text = "Duraklat"; setOnClickListener { scanning = !scanning; text = if (scanning) "Duraklat" else "Devam et" } }
+        bar.addView(FlashButton(this) { want -> setTorch(want) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = 12 })
         bar.addView(pauseBtn)
         bar.addView(Button(this).apply { text = "Bitir"; setOnClickListener { finishScan() } })
         root.addView(bar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
@@ -190,6 +197,7 @@ class CamScanActivity : Activity(), SensorEventListener {
                 ?: map.getOutputSizes(ImageFormat.YUV_420_888).filter { it.width <= 1920 }.maxByOrNull { it.width * it.height } ?: Size(1280, 960)
             focusCal = ch.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION) ?: 0
             minFocusD = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            hasFlash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             computeIntrinsics(ch)
             reader = ImageReader.newInstance(imgSize.width, imgSize.height, ImageFormat.YUV_420_888, 3).apply {
                 setOnImageAvailableListener({ r -> onImage(r) }, camHandler)
@@ -207,11 +215,12 @@ class CamScanActivity : Activity(), SensorEventListener {
         val W = imgSize.width; val H = imgSize.height
         val pre = ch.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
         val act = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-        val arr = pre ?: act
         val cal = ch.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
-        if (cal != null && cal.size >= 4 && cal[0] > 0 && arr != null) {
-            // LENS_INTRINSIC_CALIBRATION: düzeltme öncesi etkin dizi pikseli. Bozulma düzeltmesi kapalıyken çıktı bu diziden kırpılır.
-            intr = CamMath.mapIntrinsics(cal[0], cal[1], cal[2], cal[3], arr.width(), arr.height(), W, H); intrSource = "lens-calibration"
+        if (cal != null && cal.size >= 4 && cal[0] > 0 && (act ?: pre) != null) {
+            // LENS_INTRINSIC_CALIBRATION düzeltme öncesi dizinin pikselindedir. Bozulma düzeltmesi açık: çıktı düzeltilmiş
+            // (iğne deliği modeline uyan) görüntüdür ve etkin diziden kırpılır → merkez, iki dizi arasındaki kayma kadar ötelenir.
+            val a = act ?: pre!!; val dx = if (pre != null && act != null) (act.left - pre.left).toFloat() else 0f; val dy = if (pre != null && act != null) (act.top - pre.top).toFloat() else 0f
+            intr = CamMath.mapIntrinsics(cal[0], cal[1], cal[2] - dx, cal[3] - dy, a.width(), a.height(), W, H); intrSource = "lens-calibration"
         } else {
             val fl = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.5f
             val phys = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
@@ -235,26 +244,42 @@ class CamScanActivity : Activity(), SensorEventListener {
                     val rb = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                         addTarget(prev); addTarget(rs)
                         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                        // Geometriyi bozan görüntü sabitleme ve bozulma düzeltmesi kapalı (iç parametreler sabit kalsın)
+                        // Geometriyi bozan görüntü sabitleme kapalı (iç parametreler sabit kalsın)
                         set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                         if (ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) == true)
                             set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
-                        if (Build.VERSION.SDK_INT >= 28 && ch.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.contains(CaptureRequest.DISTORTION_CORRECTION_MODE_OFF) == true)
-                            set(CaptureRequest.DISTORTION_CORRECTION_MODE, CaptureRequest.DISTORTION_CORRECTION_MODE_OFF)
+                        // Mercek bozulması düzeltilsin: konum hesabı ve model iğne deliği kamera varsayar (kenarlarda birkaç piksellik eğrilik
+                        // gerçek verideki eşleşmeleri bozar)
+                        if (Build.VERSION.SDK_INT >= 28) ch.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)?.let { m ->
+                            val want = if (m.contains(CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)) CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY else if (m.contains(CaptureRequest.DISTORTION_CORRECTION_MODE_FAST)) CaptureRequest.DISTORTION_CORRECTION_MODE_FAST else -1
+                            if (want >= 0) { set(CaptureRequest.DISTORTION_CORRECTION_MODE, want); distortion = if (want == CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) "corrected-hq" else "corrected-fast" }
+                        }
                     }
-                    try {
-                        s.setRepeatingRequest(rb.build(), object : CameraCaptureSession.CaptureCallback() {
-                            override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
-                                res.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { focusD = it }
-                                afState = res.get(CaptureResult.CONTROL_AF_STATE) ?: 0
-                                lensState = res.get(CaptureResult.LENS_STATE) ?: 0
-                            }
-                        }, camHandler)
-                    } catch (e: Exception) { fail("Önizleme başlatılamadı: ${e.message}") }
+                    request = rb
+                    captureCb = object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                            res.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { focusD = it }
+                            afState = res.get(CaptureResult.CONTROL_AF_STATE) ?: 0
+                            lensState = res.get(CaptureResult.LENS_STATE) ?: 0
+                        }
+                    }
+                    rb.set(CaptureRequest.FLASH_MODE, if (torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+                    try { s.setRepeatingRequest(rb.build(), captureCb, camHandler) } catch (e: Exception) { fail("Önizleme başlatılamadı: ${e.message}") }
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) { fail("Kamera oturumu kurulamadı.") }
             }, camHandler)
         } catch (e: Exception) { fail("Kamera oturumu kurulamadı: ${e.message}") }
+    }
+
+    /** Fener: tekrarlanan isteği FLASH_MODE_TORCH ile yeniden kurar (oturum yeniden açılınca da korunur). */
+    private fun setTorch(on: Boolean): Boolean {
+        if (!hasFlash) { warn.text = "Bu kamerada flaş yok"; return false }
+        torch = on
+        camHandler.post {
+            val s = session; val rb = request ?: return@post
+            try { rb.set(CaptureRequest.FLASH_MODE, if (on) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF); s?.setRepeatingRequest(rb.build(), captureCb, camHandler) } catch (_: Exception) {}
+        }
+        return true
     }
 
     private fun closeCamera() {
@@ -351,7 +376,7 @@ class CamScanActivity : Activity(), SensorEventListener {
                     put("format", "roomscan3d-native"); put("version", 1); put("mode", "sfm")
                     put("device", JSONObject().apply { put("manufacturer", Build.MANUFACTURER); put("model", Build.MODEL); put("sdk", Build.VERSION.SDK_INT) })
                     put("camera", JSONObject().apply {
-                        put("id", camId); put("sensorOrientation", sensorOrientation); put("intrinsics", intrSource)
+                        put("id", camId); put("sensorOrientation", sensorOrientation); put("intrinsics", intrSource); put("distortion", distortion)
                         put("focusCalibration", when (focusCal) { 2 -> "calibrated"; 1 -> "approximate"; else -> "uncalibrated" })
                         put("minFocusDiopters", minFocusD.toDouble())
                     })

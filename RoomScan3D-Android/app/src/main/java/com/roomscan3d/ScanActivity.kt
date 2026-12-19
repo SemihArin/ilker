@@ -159,6 +159,12 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         pauseBtn = Button(this).apply { text = "Duraklat"; setOnClickListener { scanning = !scanning; text = if (scanning) "Duraklat" else "Devam et" } }
         val clearBtn = Button(this).apply { text = "Noktaları sil"; setOnClickListener { glView.queueEvent { cloud.clear() } } }
         val finishBtn = Button(this).apply { text = "Bitir"; setOnClickListener { finishScan() } }
+        // flaş (fener): ARCore oturumunun yapılandırmasıyla; karanlık ortamda nokta izlemeye ve renge yardımcı olur
+        bar.addView(FlashButton(this) { want ->
+            val ss = session ?: return@FlashButton false
+            glView.queueEvent { try { val c = ss.config; c.flashMode = if (want) Config.FlashMode.TORCH else Config.FlashMode.OFF; ss.configure(c) } catch (_: Exception) {} }
+            true
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = 12 })
         bar.addView(pauseBtn); bar.addView(clearBtn); bar.addView(finishBtn)
         if (!objectMode) bar.addView(Button(this).apply { text = "Yüzeyler: açık"; setOnClickListener { showPlanes = !showPlanes; text = if (showPlanes) "Yüzeyler: açık" else "Yüzeyler: kapalı" } })
         if (room) {

@@ -76,7 +76,7 @@ self.onmessage = (e) => {
   if (m.type === "sfm") { // ARCore'suz kayıt: fotoğraf konumları yalnızca kimlikli noktalardan
     try {
       const r = SFM.solve(m.views, m.tracks, Object.assign({}, m.opts, { progress: (msg, f) => post({ type: "progress", msg, f }) }));
-      post({ type: "sfm", r: Object.assign({}, r, { poses: r.poses.map((M) => (M ? Array.from(M) : null)), points: undefined, idTracks: undefined }) });
+      post({ type: "sfm", r: Object.assign({}, r, { poses: (r.poses || []).map((M) => (M ? Array.from(M) : null)), points: undefined, idTracks: undefined }) });
     } catch (err) { post({ type: "error", error: String(err && err.stack || err) }); }
     return;
   }

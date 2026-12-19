@@ -41,6 +41,28 @@ console.log(`  göreli açı hatası ortanca ${ea[ea.length >> 1].toFixed(3)}°,
 assert(ea[ea.length >> 1] < 0.1, "göreli açı");
 assert(Math.abs(scaleErr) < 0.06, "odak mesafesinden ölçek (±%6)");
 assert(upErr < 1, "yukarı yön");
+// gerçek telefona benzer: izlerde ~0.7 piksel gürültü (KLT) → yine çözülmeli
+{
+  const noisy = tracks.map((t) => ({ id: t.id, obs: t.obs.map((o) => ({ i: o.i, u: o.u + gauss() * 0.7, v: o.v + gauss() * 0.7 })) }));
+  const rn = SFM.solve(views, noisy, {});
+  assert(rn.ok && rn.registered >= rn.total * 0.95, "gürültülü izlerle de çözülmeli");
+  console.log(`✓ 0.7 px gürültülü izler: ${rn.registered}/${rn.total} foto, yansıtma hatası ${rn.rms.toFixed(2)} px`);
+}
+// yerinde dönme (konum değişmiyor): başlangıç bulunamaz → çökme yok, anlaşılır neden + boş konum listesi
+{
+  const Mc = sc.views[0].Mtrue, P = [];
+  for (let k = 0; k < 300; k++) { const d = [rng() * 2 - 1, rng() * 2 - 1, -1 - rng()], z = 0.5 + rng() * 2; P.push([Mc[12] + d[0] * z, Mc[13] + d[1] * z, Mc[14] + d[2] * z]); }
+  const rv = [], rt = new Map();
+  for (let i = 0; i < 30; i++) {
+    const a = (i * 1.5 * Math.PI) / 180, M = C.mul4(Mc, Float32Array.from([Math.cos(a), 0, -Math.sin(a), 0, 0, 1, 0, 0, Math.sin(a), 0, Math.cos(a), 0, 0, 0, 0, 1]));
+    const v = { W: 640, H: 480, fx: 520, fy: 520, cx: 320, cy: 240 }; rv.push(v);
+    const Mi = C.invertRigid(M);
+    P.forEach((X, k) => { const p = MVS.project(Mi, v, X); if (p && p[0] > 0 && p[0] < 640 && p[1] > 0 && p[1] < 480) { if (!rt.has(k)) rt.set(k, []); rt.get(k).push({ i, u: p[0], v: p[1] }); } });
+  }
+  const rr = SFM.solve(rv, [...rt].map(([id, obs]) => ({ id, obs })), {});
+  assert(!rr.ok && Array.isArray(rr.poses) && /yürü/.test(rr.reason), "yerinde dönmede açıklayıcı hata");
+  console.log("✓ yerinde dönme: " + rr.reason.slice(0, 110) + "…");
+}
 if (FULL) {
   // fotoğraflardan model: SfM konumlarıyla
   t = Date.now();

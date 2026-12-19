@@ -106,7 +106,7 @@
   }
 
   /** sağlam konum (PnP): bilinen 3B noktalar + pikseller; başlangıç M0'dan Gauss-Newton (Huber), aykırıları at */
-  function solvePnP(v, M0, corr, huber = 1.5) {
+  function solvePnP(v, M0, corr, huber = 1.5, pxk = 1) {
     let M = Float32Array.from(M0), use = corr.slice();
     for (let round = 0; round < 3; round++) {
       for (let it = 0; it < 12; it++) {
@@ -128,7 +128,7 @@
         M = C.mul4(M, Float32Array.from([R[0], R[1], R[2], 0, R[3], R[4], R[5], 0, R[6], R[7], R[8], 0, xi[3], xi[4], xi[5], 1]));
         if (th < 1e-7 && Math.hypot(xi[3], xi[4], xi[5]) < 1e-7) break;
       }
-      const Mi = C.invertRigid(M), lim = [8, 4, 3][round];
+      const Mi = C.invertRigid(M), lim = [8, 4, 3][round] * pxk;
       use = corr.filter((c) => { const p = MVS.project(Mi, v, c.X); return p && Math.hypot(p[0] - c.u, p[1] - c.v) < lim; });
       if (use.length < 10) return null;
     }
@@ -163,23 +163,36 @@
     const T = tracks.filter((t) => t.obs.length >= 2).map((t) => ({ id: t.id, obs: t.obs.slice().sort((a, b) => a.i - b.i), X: null }));
     const byView = Array.from({ length: n }, () => []); T.forEach((t, k) => t.obs.forEach((o) => byView[o.i].push([k, o])));
     const fmean = views.reduce((s, v) => s + v.fx, 0) / n;
-    // 1) başlangıç çifti
-    let init = null;
-    for (let i0 = 0; i0 < Math.min(n - 2, 30) && !init; i0 += 3) {
-      for (let j = i0 + 2; j < Math.min(n, i0 + 25); j++) {
-        const common = []; for (const [k, o] of byView[i0]) { const q = T[k].obs.find((x) => x.i === j); if (q) common.push([bearing(views[i0], o.u, o.v), bearing(views[j], q.u, q.v), k]); }
-        if (common.length < 40) break;
-        const rp = relativePose(common, 1.5 / fmean, rng); if (!rp || rp.inliers.length < 30) continue;
-        // bakış açısı farkı (üçgenleme açısı) ortancası
-        const angs = []; for (const p of rp.inliers) { const Ra = mv3(rp.R, p[0]); angs.push(Math.acos(Math.max(-1, Math.min(1, dot(unit(Ra), unit(p[1])))))); }
-        // rotasyonu çıkarılmış açı yerine, iki ışının noktadaki açısı
+    // piksel eşikleri görüntü boyutuyla ölçeklenir (640 piksel genişliğe göre ayarlandı; telefon 1440+ verir)
+    const pxk = Math.max(1, (views.reduce((s, v) => s + v.W, 0) / n) / 640);
+    // 1) başlangıç çifti: tüm dizide aranır (kullanıcı başta yerinde durmuş ya da yalnızca dönmüş olabilir);
+    //    en çok tutarlı nokta × yeterli bakış farkı olan çift seçilir
+    let init = null, bestScore = 0, tried = 0, maxCommon = 0, bestMed = 0;
+    const step = Math.max(1, Math.floor(n / 40));
+    for (let i0 = 0; i0 < n - 1; i0 += step) {
+      let found = false;
+      for (let j = i0 + 1; j < Math.min(n, i0 + 40) && !found; j++) {
+        const common = []; let disp = [];
+        for (const [k, o] of byView[i0]) { const q = T[k].obs.find((x) => x.i === j); if (q) { common.push([bearing(views[i0], o.u, o.v), bearing(views[j], q.u, q.v), k]); disp.push(Math.hypot(q.u - o.u, q.v - o.v)); } }
+        maxCommon = Math.max(maxCommon, common.length);
+        if (common.length < 40) break; // izler koptu: daha uzağı denemenin anlamı yok
+        disp.sort((x, y) => x - y); if (disp[disp.length >> 1] < views[i0].W * 0.02) continue; // neredeyse aynı görüntü
+        tried++;
+        const rp = relativePose(common, (1.5 * pxk) / fmean, rng, 200); if (!rp || rp.inliers.length < 30) continue;
         const tri = []; for (const p of rp.inliers) { const d = depths(rp.R, rp.t, p[0], p[1]); if (!d || d[0] <= 0 || d[1] <= 0) continue; const X1 = p[0].map((x) => x * d[0]), c2 = mv3(tr3(rp.R), rp.t.map((x) => -x)); const a1 = unit(X1), a2 = unit([X1[0] - c2[0], X1[1] - c2[1], X1[2] - c2[2]]); tri.push(Math.acos(Math.max(-1, Math.min(1, dot(a1, a2))))); }
-        tri.sort((a, b) => a - b);
-        const med = tri.length ? tri[tri.length >> 1] : 0;
-        if (med > ((opts.initDeg ?? 3) * Math.PI) / 180 && rp.front > rp.inliers.length * 0.9) { init = { i0, j, rp, med }; break; }
+        tri.sort((x, y) => x - y);
+        const med = tri.length ? tri[tri.length >> 1] : 0; bestMed = Math.max(bestMed, med);
+        if (med > ((opts.initDeg ?? 3) * Math.PI) / 180 && rp.front > rp.inliers.length * 0.85) {
+          const score = rp.inliers.length * Math.min(med, (8 * Math.PI) / 180);
+          if (score > bestScore) { bestScore = score; init = { i0, j, rp, med }; }
+          found = true; // bu başlangıç için ilk yeterli açılı komşu yeter
+        }
       }
     }
-    if (!init) return { ok: false, reason: "Başlangıç için yeterli bakış farkı olan iki fotoğraf bulunamadı. Nesnenin etrafında daha geniş dön." };
+    if (!init) {
+      const lens = T.map((t) => t.obs.length).sort((x, y) => x - y);
+      return { ok: false, reason: `Başlangıç için yeterli bakış farkı olan iki fotoğraf bulunamadı (${n} foto, ${T.length} nokta, nokta başına ortanca ${lens.length ? lens[lens.length >> 1] : 0} fotoğraf, iki foto arası en çok ${maxCommon} ortak nokta, ${tried} çift denendi, en büyük bakış farkı ${((bestMed * 180) / Math.PI).toFixed(1)}°). Olduğun yerde dönmek yerine nesnenin etrafında yürü ya da yana kay`, poses: views.map(() => null), registered: 0, total: n };
+    }
     const I3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     const setP = (i, M) => { V[i].M = Float32Array.from(M); V[i].Minv = C.invertRigid(V[i].M); };
     setP(init.i0, toM(I3, [0, 0, 0]));
@@ -196,7 +209,7 @@
       }
       if (ba < ((opts.triDeg ?? 1.5) * Math.PI) / 180) return false;
       const X = MVS.triangulate2(V[best[0].i], best[0], V[best[1].i], best[1]); if (!X) return false;
-      for (const o of ob) { const p = MVS.project(V[o.i].Minv, V[o.i], X); if (!p || Math.hypot(p[0] - o.u, p[1] - o.v) > 4) return false; }
+      for (const o of ob) { const p = MVS.project(V[o.i].Minv, V[o.i], X); if (!p || Math.hypot(p[0] - o.u, p[1] - o.v) > 4 * pxk) return false; }
       t.X = X; return true;
     };
     const rayW = (o) => { const v = V[o.i], b = bearing(v, o.u, o.v), M = v.M; return unit([M[0] * b[0] + M[4] * b[1] + M[8] * b[2], M[1] * b[0] + M[5] * b[1] + M[9] * b[2], M[2] * b[0] + M[6] * b[1] + M[10] * b[2]]); };
@@ -205,30 +218,35 @@
       const ids = [...reg].sort((a, b) => a - b), map = new Map(ids.map((v, k) => [v, k])), VV = ids.map((i) => V[i]);
       const TT = T.filter((t) => t.X).map((t) => ({ X: t.X, obs: t.obs.filter((o) => map.has(o.i)).map((o) => ({ i: map.get(o.i), u: o.u, v: o.v })), src: t })).filter((t) => t.obs.length >= 2);
       const M0 = VV.map((v) => Float32Array.from(v.M)), w = ids.map((i) => (i === init.i0 ? 1e6 : 1e-6));
-      MVS.jointBA(VV, TT, M0, { R: 1, T: 1, w }, opts.huber ?? 1.0, iters, 1e-3);
+      MVS.jointBA(VV, TT, M0, { R: 1, T: 1, w }, (opts.huber ?? 1.0) * pxk, iters, 1e-3);
       for (const t of TT) t.src.X = t.X;
       VV.forEach((v) => (v.Minv = C.invertRigid(v.M)));
       // aykırı gözlemler: 4 pikselden uzak olanlar izden çıkar (yalnızca kayıtlı görüşlerde)
       let drop = 0;
-      for (const t of T) if (t.X) { const keep = t.obs.filter((o) => { if (!reg.has(o.i)) return true; const p = MVS.project(V[o.i].Minv, V[o.i], t.X); const ok = p && Math.hypot(p[0] - o.u, p[1] - o.v) < 4; if (!ok) drop++; return ok; }); t.obs = keep; if (keep.filter((o) => reg.has(o.i)).length < 2) t.X = null; }
+      for (const t of T) if (t.X) { const keep = t.obs.filter((o) => { if (!reg.has(o.i)) return true; const p = MVS.project(V[o.i].Minv, V[o.i], t.X); const ok = p && Math.hypot(p[0] - o.u, p[1] - o.v) < 4 * pxk; if (!ok) drop++; return ok; }); t.obs = keep; if (keep.filter((o) => reg.has(o.i)).length < 2) t.X = null; }
       return drop;
     };
     ba(6);
     // 3) sırayla ekle: başlangıçtan ileri, sonra geriye
     const order = []; for (let i = init.j + 1; i < n; i++) order.push([i, i - 1]); for (let i = init.j - 1; i > init.i0; i--) order.push([i, i + 1]); for (let i = init.i0 - 1; i >= 0; i--) order.push([i, i + 1]);
     let fails = 0, sinceBA = 0;
+    // yerleşemeyen fotoğraflar sonda bir kez daha denenir (bu arada yeni noktalar üçgenlenmiş olur)
+    for (let pass = 0; pass < 2; pass++) {
+    if (pass) { ba(3); fails = 0; }
     for (const [i, nb] of order) {
       if (reg.has(i)) continue;
       const corr = []; for (const [k, o] of byView[i]) if (T[k].X) corr.push({ X: T[k].X, u: o.u, v: o.v });
       // başlangıç: en yakın kayıtlı komşunun konumu
       let near = nb; for (let d = 1; !reg.has(near) && d < n; d++) { if (reg.has(i - d)) near = i - d; else if (reg.has(i + d)) near = i + d; }
       if (corr.length < 12 || !reg.has(near)) { fails++; continue; }
-      const r = solvePnP(V[i], V[near].M, corr);
-      if (!r || r.inliers < 12 || r.rms > 2.5) { fails++; continue; }
+      const r = solvePnP(V[i], V[near].M, corr, 1.5 * pxk, pxk);
+      if (!r || r.inliers < 12 || r.rms > 2.5 * pxk) { fails++; continue; }
       setP(i, r.M); reg.add(i);
       for (const [k] of byView[i]) if (!T[k].X) triangulate(T[k]);
       if (++sinceBA >= (opts.baEvery ?? 8)) { ba(3); sinceBA = 0; }
       log(`Fotoğraf konumları (görüntüden): ${reg.size} / ${n}`, reg.size / n);
+    }
+    if (!fails) break;
     }
     // son: yeniden üçgenle, iki tur ortak ayar
     for (const t of T) if (!t.X) triangulate(t);
