@@ -36,18 +36,26 @@ class CoreTest {
         val f = RecordFormat.Frame(12.5, FloatArray(16) { it.toFloat() }, W, H, 100f, 101f, 2f, 1.5f, 2, 1,
             0.7f, 0, 4, 1.25f, ShortArray(W * H) { (it * 100).toShort() }, ByteArray(W * H) { 200.toByte() }, ByteArray(6) { it.toByte() })
         val bytes = RecordFormat.encode(f)
+        // ikinci kare yoğun derinlik düzlemiyle (bayrak bit0)
+        val f2 = RecordFormat.Frame(12.5, FloatArray(16) { it.toFloat() }, W, H, 100f, 101f, 2f, 1.5f, 2, 1,
+            0.7f, 0, 4, 1.25f, ShortArray(W * H) { (it * 100).toShort() }, ByteArray(W * H) { 200.toByte() }, ByteArray(6) { it.toByte() },
+            ShortArray(W * H) { (2000 + it).toShort() })
+        val bytes2 = RecordFormat.encode(f2)
+        assertEquals(RecordFormat.size(f) + W * H * 2, bytes2.size)
+        assertEquals(1, ByteBuffer.wrap(bytes2).order(ByteOrder.LITTLE_ENDIAN).getInt(128))
         // Web tarafının ayrıştırıcısı (scan-core.js nativeFrames) aynı dosyayla sınanır: test/native.test.js
-        java.io.File("build").mkdirs(); java.io.File("build/rs3f-sample.bin").writeBytes(bytes + bytes)
+        java.io.File("build").mkdirs(); java.io.File("build/rs3f-sample.bin").writeBytes(bytes + bytes2)
         val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(RecordFormat.size(f), b.capacity())
-        assertEquals(RecordFormat.MAGIC, b.getInt(0)); assertEquals(128, b.getInt(4)); assertEquals(12.5, b.getDouble(8), 0.0)
+        assertEquals(RecordFormat.MAGIC, b.getInt(0)); assertEquals(RecordFormat.HEADER, b.getInt(4)); assertEquals(0, b.getInt(128)); assertEquals(12.5, b.getDouble(8), 0.0)
         assertEquals(15f, b.getFloat(16 + 15 * 4), 0f)
         assertEquals(W, b.getInt(80)); assertEquals(H, b.getInt(84)); assertEquals(101f, b.getFloat(92), 0f)
         assertEquals(2, b.getInt(104)); assertEquals(1, b.getInt(108)); assertEquals(0.7f, b.getFloat(112), 0f)
         assertEquals(4, b.getInt(120)); assertEquals(1.25f, b.getFloat(124), 0f)
-        assertEquals(1100.toShort(), b.getShort(128 + 11 * 2))
-        assertEquals(200.toByte(), b.get(128 + W * H * 2))
-        assertEquals(5.toByte(), b.get(128 + W * H * 3 + 5))
+        val h = RecordFormat.HEADER
+        assertEquals(1100.toShort(), b.getShort(h + 11 * 2))
+        assertEquals(200.toByte(), b.get(h + W * H * 2))
+        assertEquals(5.toByte(), b.get(h + W * H * 3 + 5))
     }
 
     @Test fun nv21FromStridedPlanes() {

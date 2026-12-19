@@ -3,7 +3,7 @@
 // birleştirilmiş yüzeye ışın izlenerek renkli splatlar (fotogerçekçi model) üretilir.
 /* global ScanCore */
 importScripts("scan-core.js");
-let vol = null, tracker = null;
+let vol = null, tracker = null, depthFix = null;
 // Paralel füzyon (kayıt içe aktarımı): bloklar işçilere paylaştırılır; bu işçi parça 0'ı tutar, diğerlerine
 // kareleri MessagePort ile iletir. Sanal oda modunda takip ayrı ve biraz daha kaba (≥4 cm) bir hacimde yürür.
 let tvol = null, shards = [], doneWait = null;
@@ -92,6 +92,8 @@ async function handle(m) {
     if (m.type === "init") {
       vol = new ScanCore.TSDFVolume(m.opts);
       if (m.port) { shardPort(m.port); return; } // yardımcı parça işçisi
+      const df = (m.opts && m.opts.depthFix) || { fix: "rules" };
+      depthFix = Object.assign({}, df, { net: df.netJSON ? new ScanCore.DepthFixNet(df.netJSON) : null }); delete depthFix.netJSON;
       shards = (m.ports || []).map((port) => {
         const s = { port, out: 0 };
         port.onmessage = (e) => {
@@ -113,6 +115,7 @@ async function handle(m) {
     } else if (m.type === "frame") {
       const t0 = performance.now();
       const f = m.frame;
+      if (f.dense) ScanCore.fixDepth(f, depthFix || { fix: "rules" }); // v10.4+ kaydı: ham + yoğun derinlik burada birleşir
       let track = null, r = { blocks: 0 };
       if (tracker) {
         const res = tracker.process(f);

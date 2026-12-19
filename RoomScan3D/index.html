@@ -82,6 +82,7 @@ table.walls td:last-child{color:var(--muted)}
         <label class="row">Çözünürlük (voksel)<select id="optVoxel"><option value="0.02">2 cm · ayrıntılı, yavaş</option><option value="0.03" selected>3 cm · dengeli</option><option value="0.04">4 cm · hızlı</option></select></label>
         <label class="row">En uzak derinlik<select id="optRange"><option value="3">3 m · daha doğru</option><option value="4" selected>4 m</option><option value="5">5 m · geniş oda</option></select></label>
         <label class="row">Ham derinlik (raw, önerilen)<input type="checkbox" id="optRaw" checked></label>
+        <label class="row">Sinir ağıyla hayalet ayıklama (deneysel, yerel kayıt; içe aktarma yavaşlar)<input type="checkbox" id="optNN"></label>
         <label class="row">Kamera rengini dikey çevir<input type="checkbox" id="optFlip"></label>
         <div class="small">Ham derinlik yumuşatılmamış ölçümdür ve ölçüm için daha doğrudur; destekleyen Chrome sürümlerinde kullanılır. Renkler ters gelirse (tavan rengi zeminde gibi) "dikey çevir"i aç.</div>
       </div>
@@ -197,9 +198,9 @@ table.walls td:last-child{color:var(--muted)}
 "use strict";
 const $ = (s) => document.querySelector(s);
 const C = window.ScanCore;
-const settings = Object.assign({ voxel: 0.03, range: 4, flip: false, raw: true }, JSON.parse(localStorage.getItem("rs3d") || "{}"));
-$("#optVoxel").value = String(settings.voxel); $("#optRange").value = String(settings.range); $("#optFlip").checked = settings.flip; $("#optRaw").checked = settings.raw;
-for (const [id, key, conv] of [["#optVoxel", "voxel", Number], ["#optRange", "range", Number], ["#optFlip", "flip", null], ["#optRaw", "raw", null]])
+const settings = Object.assign({ voxel: 0.03, range: 4, flip: false, raw: true, nn: false }, JSON.parse(localStorage.getItem("rs3d") || "{}"));
+$("#optVoxel").value = String(settings.voxel); $("#optRange").value = String(settings.range); $("#optFlip").checked = settings.flip; $("#optRaw").checked = settings.raw; $("#optNN").checked = settings.nn;
+for (const [id, key, conv] of [["#optVoxel", "voxel", Number], ["#optRange", "range", Number], ["#optFlip", "flip", null], ["#optRaw", "raw", null], ["#optNN", "nn", null]])
   $(id).onchange = (e) => { settings[key] = conv ? conv(e.target.value) : e.target.checked; localStorage.setItem("rs3d", JSON.stringify(settings)); };
 
 function show(id) { for (const s of ["#home", "#result", "#photo"]) $(s).classList.toggle("hidden", s !== id); scrollTo(0, 0); }
@@ -469,7 +470,11 @@ async function importNative(id) {
       w.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range, shard: { i, n: nPar } }, port: ch.port2 }, [ch.port2]);
       ports.push(ch.port1); AR.shardWorkers.push(w);
     }
-    worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range, track: room }, ports }, ports);
+    // Ham + yoğun derinliği birleştirme işçide yapılır (kurallar; ayarda açıksa sinir ağı ayıklaması: ml/depthfix.json)
+    let depthFix = { fix: "rules" };
+    if (settings.nn) try { depthFix = { fix: "hybrid", threshold: 0.1, netJSON: await (await fetch("ml/depthfix.json")).json() }; } catch (e) { console.warn("sinir ağı yüklenemedi", e); }
+    AR.depthFixMode = depthFix.fix;
+    worker.postMessage({ type: "init", opts: { voxel: settings.voxel, maxDepth: settings.range, track: room, depthFix }, ports }, ports);
     AR.parallel = nPar; AR.importT0 = performance.now();
     Object.assign(AR, { worker, measures: [], depthType: room ? "ARCore yoğun derinlik + güven (yerel, sanal oda)" : "ARCore ham derinlik + güven (yerel)", stats: {}, session: null, native: { id, meta }, pending: 0, track: null, roomView: null });
     worker.onmessage = onWorkerMessage;
@@ -477,7 +482,7 @@ async function importNative(id) {
     const samples = [];
     let n = 0, keyAhead = 0, keyIdx = 0;
     const keyFetch = [];
-    for (const r of C.nativeFrames(bin)) {
+    for (const r of C.nativeFrames(bin, { fix: "none" })) {
       samples.push({ focusD: r.focusD, lensState: r.lensState, afState: r.afState, centerDepth: r.centerDepth });
       const f = r.frame, k = keyByFrame.get(r.index);
       f.t = r.t;
@@ -488,7 +493,7 @@ async function importNative(id) {
         f.key = { blob, CW: k.W, CH: k.H, Pc: C.projFromIntrinsics(k.W, k.H, k.fx, k.fy, k.cx, k.cy), sharp: k.sharp };
       }
       AR.pending = (AR.pending || 0) + 1;
-      worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.conf.buffer].concat(f.color ? [f.color.buffer] : []));
+      worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.conf.buffer].concat(f.color ? [f.color.buffer] : [], f.dense ? [f.dense.buffer] : []));
       while (AR.pending > 6) await new Promise((res) => (AR.slotFree = res)); // işçi kuyruğu belleği şişirmesin (işçi bir kare bitirince uyanır)
       if (++n % 15 === 0) { busy(`Derinlik birleştiriliyor: ${n} / ${meta.frames} kare`); await new Promise((res) => setTimeout(res, 0)); }
     }
@@ -952,7 +957,7 @@ function renderDims(room, meta) {
   if (ts) notes.push(`Sanal oda takibi: ${ts.frames} kare odaya hizalandı; ${ts.ignored} küçük sapma yok sayıldı, ${ts.corrections} kayma düzeltildi, ${ts.relocs} kez telefon yeniden bulundu` + (ts.verifiedJumps || ts.unverifiedJumps ? `, ARCore konum sıçramalarından ${(ts.verifiedJumps || 0) + (ts.unverifiedJumps || 0)} tanesi modelle tutarlı bulunup aynen kabul edildi` : "") +
     (ts.arJumps ? ` (ARCore ${ts.arJumps} kez sıçradı)` : "") + (ts.replayed ? `; kayıp sırasında bekletilen ${ts.replayed} kare doğru konumla geri işlendi` : "") + (ts.held - (ts.replayed || 0) > 0 ? `; konumu doğrulanamayan ${ts.held - (ts.replayed || 0)} kare modele katılmadı` : "") + (ts.resumed ? `; ${ts.resumed} kez "yeni bölge" olarak devam edildi` : "") + ".");
   const nm = meta && meta.native && meta.native.meta;
-  if (nm) notes.push(`Yerel tarama: ${nm.device.manufacturer} ${nm.device.model}, kamera ${nm.cameraConfig.cpu || "?"}${nm.cameraConfig.depthSensor ? " + ToF" : ""}, ${nm.frames} derinlik karesi, ${nm.keys} tam çözünürlüklü foto. Ham derinliğin boş ya da güvensiz kaldığı yerler (beyaz duvar gibi dokusuz yüzeyler) ARCore'un yoğun derinliğiyle düşük ağırlıkla dolduruldu.`);
+  if (nm) notes.push(`Yerel tarama: ${nm.device.manufacturer} ${nm.device.model}, kamera ${nm.cameraConfig.cpu || "?"}${nm.cameraConfig.depthSensor ? " + ToF" : ""}, ${nm.frames} derinlik karesi, ${nm.keys} tam çözünürlüklü foto. Ham derinliğin boş ya da güvensiz kaldığı yerler (beyaz duvar gibi dokusuz yüzeyler) ARCore'un yoğun derinliğiyle düşük ağırlıkla dolduruldu` + (AR.depthFixMode === "hybrid" ? "; hata payı büyük pikseller sinir ağıyla ayıklandı (deneysel)." : "."));
   $("#dimsNote").innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join("");
 }
 

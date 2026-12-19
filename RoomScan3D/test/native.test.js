@@ -8,14 +8,30 @@ let seed = 5; const rng = () => ((seed = (seed * 1103515245 + 12345) & 0x7ffffff
 {
   const f = path.join(__dirname, "..", "..", "RoomScan3D-Android", "app", "build", "rs3f-sample.bin");
   if (fs.existsSync(f)) {
-    const b = fs.readFileSync(f), recs = [...C.nativeFrames(new Uint8Array(b))];
+    const b = fs.readFileSync(f), recs = [...C.nativeFrames(new Uint8Array(b), { fix: "none" })];
     assert(recs.length === 2, "iki örnek kare");
     const r = recs[1];
     assert(r.t === 12.5 && r.M[15] === 15 && r.W === 4 && r.H === 3 && Math.abs(r.fy - 101) < 1e-6 && r.cy === 1.5, "başlık");
     assert(Math.abs(r.focusD - 0.7) < 1e-6 && r.lensState === 0 && r.afState === 4 && r.centerDepth === 1.25, "odak alanları");
     assert(Math.abs(r.frame.depth[11] - 1.1) < 1e-6 && r.frame.conf[0] === 200 && r.frame.color[5] === 4 && r.frame.color[4] === 3, "derinlik/güven/renk");
-    console.log("✓ Kotlin kayıt biçimi ↔ scan-core.nativeFrames uyumlu");
+    const raw2 = [...C.nativeFrames(new Uint8Array(b), { fix: "none" })];
+    assert(raw2[0].frame.dense === undefined && Math.abs(raw2[1].frame.dense[3] - 2.003) < 1e-6 && Math.abs(raw2[1].frame.depth[11] - 1.1) < 1e-6, "yoğun derinlik düzlemi (bayrak bit0)");
+    console.log("✓ Kotlin kayıt biçimi ↔ scan-core.nativeFrames uyumlu (yoğun derinlik düzlemi dahil)");
   } else console.log("! Kotlin örnek dosyası yok (önce: gradle testDebugUnitTest); biçim uyumu atlandı");
+}
+
+// 1b) Sinir ağı (ml/depthfix.json): JS çıkarımı PyTorch ile aynı sonucu vermeli; karma ayıklama kuralların alt kümesi
+{
+  const ref = require("./depthfix-ref.json"), net = new C.DepthFixNet(require("../ml/depthfix.json"));
+  const o = net.run(Float32Array.from(ref.raw), Uint8Array.from(ref.conf), Float32Array.from(ref.dense), ref.W, ref.H);
+  let m = 0; for (let i = 0; i < o.length; i++) m = Math.max(m, Math.abs(o[i] - ref.out[i]));
+  assert(m < 2e-4, "DepthFixNet JS ↔ PyTorch farkı " + m);
+  const mk = () => ({ W: ref.W, H: ref.H, depth: Float32Array.from(ref.raw), conf: Uint8Array.from(ref.conf), dense: Float32Array.from(ref.dense), fx: 6, fy: 6 });
+  const a = C.fixDepth(mk(), { fix: "rules" }), b = C.fixDepth(mk(), { fix: "hybrid", net, threshold: 0.1 });
+  let na = 0, nb = 0, sub = true;
+  for (let i = 0; i < a.depth.length; i++) { if (a.depth[i] > 0) na++; if (b.depth[i] > 0) { nb++; if (b.depth[i] !== a.depth[i]) sub = false; } }
+  assert(na > 0 && nb <= na && sub && a.dense === undefined, "karma ayıklama");
+  console.log(`✓ DepthFixNet: JS ↔ PyTorch en büyük fark ${m.toExponential(1)} · kurallar ${na} piksel, karma ${nb}`);
 }
 
 // 2) Sentetik yerel kayıt: yatay sensör (160×120, 4:3), ayrı 16:9 renk kamerası, güven görüntüsü

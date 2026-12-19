@@ -13,6 +13,43 @@ derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek m
 (SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
 3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
 
+## Sanal oda simülatörü ve sinir ağı (v10.4)
+
+`ml/` klasörü:
+
+- `sim.py`: rastgele odalar üreten 3D simülatör. Odalarda kapı, pencere (dışarıda karşı bina), koridor ve 2–6 mobilya bulunur; dokulu ve dokusuz yüzeyler vardır. Sanal telefon kamerası (160×120) ARCore'a benzer derinlik çizer:
+  - **ham derinlik:** dokusuz yüzeyde çoğunlukla yok; mesafeyle büyüyen ilişkili gürültü, kenarlarda uçan pikseller, %2 aykırı değer, güven değeri;
+  - **yoğun derinlik:** güvenli ölçümlerden düzgünleştirerek doldurma (kenar rampaları) ve kare başına düşük frekanslı %6 ölçek hatası.
+- `sim_seq.py`: sanal odada telefonla tarama kaydı (3 durak × 3 eğim × 360°). Kayıt, Android'in yazdığı biçimle aynıdır.
+- `train.py`: DepthFixNet'i eğitir (PyTorch). Ağın 8 kanallı, 5 katmanlı, 2148 parametreli, genişletilmiş evrişimli bir yapısı vardır. Her piksel için derinlik düzeltmesi ve kendi göreli hata payını (Laplace olabilirliği) öğrenir. Eğitim 6400 sanal kareyle yapıldı. Tahmin edilen hata payı gerçeğiyle sıralı çıkıyor: tahmin %0–1 ise gerçek ortanca %0,4; %1–2 ise %0,7; %2–4 ise %1,3; %4–8 ise %4,5.
+- `fusion_eval.js`: uçtan uca değerlendirme. Kayıt → birleştirme → TSDF → mesh → oda zinciri çalıştırılır ve sonuç gerçek sahneyle karşılaştırılır: hayalet yüzey (>10 cm), doğru yüzey (<3 cm), %90 hata, oda alanı.
+- `tune_rules.js`: kural eşiklerini uçtan uca rastgele aramayla ayarlar. Ayar ilk 6 odada yapılır, sonuç görülmemiş 6 odada ölçülür.
+- `depthfix.json`: eğitilmiş ağırlıklar. JS çıkarımı PyTorch ile aynı sonucu verir (en büyük fark 2·10⁻⁶; `test/native.test.js`).
+
+**Sonuçlar (12 sanal oda, uçtan uca)**
+
+| Yöntem | Doğru yüzey | Hayalet | %90 hata | Oda alanı hatası |
+|---|---|---|---|---|
+| v10.3 kuralları | 155,5 | %3,18 | 53 mm | %14,5 |
+| Karma: kurallar + ağın ayıklaması (b > 0,1 atılır) | 152,4 | %2,97 | 52 mm | %9,2 |
+
+- **Yalnız ağ:** derinliği tamamen ağa bıraktığımda (ilk 6 oda, b ≤ 0,1) kurallarla aynı düzeye geldi: doğru yüzey 133 / 146, hayalet %3,0 / %3,3. Daha sıkı eşikler hayaleti silse de odanın büyük kısmını da siliyordu.
+- **Kural ayarı:** ayarlanan eşikler görülmemiş odalarda v10.3'ten iyi çıkmadı; ya hayaleti kesip oda ölçüsünü bozdular ya da oda alanı hatasını artırdılar. v10.3 kuralları korundu.
+- **Ağın sınırı:** tek bir derinlik karesinden yoğun derinliğin kare başına ölçek hatası görülemiyor. Ağ bu yüzden derinliği belirgin biçimde düzeltemiyor; asıl katkısı hatalı pikselleri tanımak.
+- **Varsayılan:** karma kip ayarlarda "Sinir ağıyla hayalet ayıklama (deneysel)" olarak kapalı geliyor. Kazanç küçük ve yalnızca simülatörde ölçüldü. İçe aktarmayı kare başına yaklaşık 65 ms (masaüstü) yavaşlatıyor.
+
+**Kayıt biçimi:** v10.4'ten itibaren Android kayda ham derinliği ve ARCore yoğun derinliğini ayrı ayrı yazar (başlık 136 bayt, bayrak bit0). Birleştirmeyi web tarafı yapar; bu sayede aynı kayıt hem kurallarla hem ağla yeniden işlenebilir. Eski kayıtlar aynen okunur.
+
+Yeniden üretmek için:
+
+```
+pip install torch numpy
+python3 ml/sim.py 1600 /tmp/sim_tr1.npz 101    # … sim_tr2..4, sim_val (400 kare)
+python3 ml/train.py /tmp ml/depthfix.json 8
+python3 ml/sim_seq.py /tmp/seq/room1 501       # … room1..12
+node ml/fusion_eval.js ml/depthfix.json /tmp/seq/room{1..12}
+```
+
 ## İkinci gerçek tarama (v10.3)
 
 v10.2 ile oda bütünüyle çıktı (üstten dikdörtgen oda belirgin), ama iki kusur vardı:

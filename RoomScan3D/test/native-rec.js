@@ -12,17 +12,20 @@ function makeNativeRecording(opts = {}) {
     const Vm = C.lookAt(pose.eye, [pose.eye[0] + Math.cos(pose.pitch) * Math.sin(pose.yaw), pose.eye[1] + Math.sin(pose.pitch), pose.eye[2] - Math.cos(pose.pitch) * Math.cos(pose.yaw)], [0, 1, 0]);
     // Telefon dikey tutulur, sensör yatay okunur: görüntünün "yukarı"sı dünyada yataydır (90° yuvarlanma)
     const M = C.mul4(C.invertRigid(Vm), new Float32Array([0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]));
-    const depth = new Uint16Array(W * H), conf = new Uint8Array(W * H);
+    const depth = new Uint16Array(W * H), conf = new Uint8Array(W * H), dense = new Uint16Array(W * H);
     for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
       const x = (c + 0.5 - cx) / fx, y = -(r + 0.5 - cy) / fy, L = Math.hypot(x, y, 1);
       const d = [(M[0] * x + M[4] * y - M[8]) / L, (M[1] * x + M[5] * y - M[9]) / L, (M[2] * x + M[6] * y - M[10]) / L];
       const t = scene.raycast(pose.eye, d), i = r * W + c;
+      // opts.dense: ARCore yoğun derinliği benzeri (her pikselde, %2 ölçek hatası); ayrı rastgele dizi → diğer testler değişmez
+      if (opts.dense && isFinite(t) && t < 8) dense[i] = Math.round((t / L) * (1 + (drng() - 0.5) * 0.04) * 1000);
       if (!isFinite(t) || t > 8 || rng() < scene.cfg.holes) continue;
       if (rng() < 0.12) { depth[i] = Math.round((0.4 + rng() * 5) * 1000); conf[i] = Math.floor(rng() * 30); continue; } // ARCore'un güvenmediği hatalı ölçüm
       depth[i] = Math.round((t / L) * (1 + (rng() - 0.5) * 0.02) * 1000); conf[i] = 180 + Math.floor(rng() * 75);
     }
-    return { M, depth, conf };
+    return { M, depth, conf, dense };
   }
+  let dseed = 11; const drng = () => ((dseed = (dseed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
   function centerDepth(depth, conf) {
     const v = [];
     for (let r = H / 2 - 12; r < H / 2 + 12; r++) for (let c = W / 2 - 16; c < W / 2 + 16; c++) { const i = r * W + c; if (depth[i] && conf[i] >= 100) v.push(depth[i]); }
@@ -51,14 +54,16 @@ function makeNativeRecording(opts = {}) {
     const CW = W / 2, CH = H / 2, rgb = new Uint8Array(CW * CH * 3);
     const center = centerDepth(depth, conf), settled = rng() < 0.7;
     const focusD = isFinite(center) ? ((1 / center - Bc) / A) * (1 + (rng() - 0.5) * 0.03) : 0.5;
-    const buf = new ArrayBuffer(128 + W * H * 3 + CW * CH * 3), dv = new DataView(buf);
-    dv.setInt32(0, 0x52533346, true); dv.setInt32(4, 128, true); dv.setFloat64(8, tt, true);
+    const HS = opts.dense ? 136 : 128;
+    const buf = new ArrayBuffer(HS + W * H * 3 + CW * CH * 3 + (opts.dense ? W * H * 2 : 0)), dv = new DataView(buf);
+    dv.setInt32(0, 0x52533346, true); dv.setInt32(4, HS, true); dv.setFloat64(8, tt, true);
     for (let i = 0; i < 16; i++) dv.setFloat32(16 + i * 4, M[i], true);
     [W, H].forEach((v, i) => dv.setInt32(80 + i * 4, v, true)); [fx, fy, cx, cy].forEach((v, i) => dv.setFloat32(88 + i * 4, v, true));
     dv.setInt32(104, CW, true); dv.setInt32(108, CH, true);
     dv.setFloat32(112, focusD, true); dv.setInt32(116, settled ? 0 : 1, true); dv.setInt32(120, settled ? 4 : 1, true); dv.setFloat32(124, center, true);
-    for (let i = 0; i < W * H; i++) dv.setUint16(128 + i * 2, depth[i], true);
-    new Uint8Array(buf, 128 + W * H * 2, W * H).set(conf);
+    for (let i = 0; i < W * H; i++) dv.setUint16(HS + i * 2, depth[i], true);
+    new Uint8Array(buf, HS + W * H * 2, W * H).set(conf);
+    if (opts.dense) { dv.setInt32(128, 1, true); const o = HS + W * H * 3 + CW * CH * 3; for (let i = 0; i < W * H; i++) dv.setUint16(o + i * 2, rec.dense[i], true); }
     parts.push(new Uint8Array(buf));
     if (k % 3 === 0) {
       // renk anahtar karesi: kendi iç parametreleriyle (renderColor dikey FOV ve en-boy alır; satır 0 = alt → üstten başlat)

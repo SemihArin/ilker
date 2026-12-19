@@ -76,7 +76,7 @@ class FocusModel(private val maxSamples: Int = 400) {
 
 /** Kayıt biçimi: frames.bin — her kare sabit 128 baytlık başlık + derinlik + güven + renk. */
 object RecordFormat {
-    const val HEADER = 128
+    const val HEADER = 136 // 128: bayraklar (bit0 = yoğun derinlik düzlemi kaydın sonunda)
     const val MAGIC = 0x52533346 // "RS3F"
 
     class Frame(
@@ -85,9 +85,10 @@ object RecordFormat {
         val CW: Int, val CH: Int,
         val focusD: Float, val lensState: Int, val afState: Int, val centerDepth: Float,
         val depthMm: ShortArray, val conf: ByteArray, val rgb: ByteArray,
+        val denseMm: ShortArray? = null, // ARCore yoğun derinliği (varsa; bayrak bit0)
     )
 
-    fun size(f: Frame) = HEADER + f.W * f.H * 2 + f.W * f.H + f.CW * f.CH * 3
+    fun size(f: Frame) = HEADER + f.W * f.H * 2 + f.W * f.H + f.CW * f.CH * 3 + (if (f.denseMm != null) f.W * f.H * 2 else 0)
 
     fun encode(f: Frame): ByteArray {
         val bb = ByteBuffer.allocate(size(f)).order(ByteOrder.LITTLE_ENDIAN)
@@ -96,9 +97,11 @@ object RecordFormat {
         bb.putInt(f.W); bb.putInt(f.H); bb.putFloat(f.fx); bb.putFloat(f.fy); bb.putFloat(f.cx); bb.putFloat(f.cy)
         bb.putInt(f.CW); bb.putInt(f.CH)
         bb.putFloat(f.focusD); bb.putInt(f.lensState); bb.putInt(f.afState); bb.putFloat(f.centerDepth)
+        bb.putInt(if (f.denseMm != null) 1 else 0)
         bb.position(HEADER)
         for (v in f.depthMm) bb.putShort(v)
         bb.put(f.conf); bb.put(f.rgb)
+        f.denseMm?.let { for (v in it) bb.putShort(v) }
         return bb.array()
     }
 }

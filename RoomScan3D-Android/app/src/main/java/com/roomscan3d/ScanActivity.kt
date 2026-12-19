@@ -375,13 +375,19 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         // Ham derinliğin boş ya da güvensiz pikselleri (dokusuz yüzey) ARCore'un yoğun derinliğiyle doldurulur (güven 50 →
         // düşük ağırlık). Yoğun derinlik nesne kenarlarında ön ve arka yüzey arasında yumuşak bir RAMPA çizer: bu rampalar
         // odada havada duran eğik "perde" yüzeyler üretiyordu → bakışa neredeyse paralel (>75°) eğimli dolgu atılır.
+        // Kayda HAM derinlik ve yoğun derinlik ayrı ayrı yazılır (birleştirmeyi web tarafı yapar: kurallar ya da sinir ağı).
+        // Ekrandaki canlı noktalar ve merkez mesafesi için birleşik kopya burada kurallarla üretilir.
+        var denseRec: ShortArray? = null
+        var depthLive = depth; var confLive = conf
         if (full != null && full.width == W && full.height == H) {
             val fp = full.planes[0]
             val dense = ShortArray(W * H); ImageOps.copyPlane16(fp.buffer, fp.rowStride, fp.pixelStride, W, H, dense)
-            diag[D_RAMP] += DepthFill.fill(depth, conf, dense, W, H, fx, fy)
+            denseRec = dense
+            depthLive = depth.copyOf(); confLive = conf.copyOf()
+            diag[D_RAMP] += DepthFill.fill(depthLive, confLive, dense, W, H, fx, fy)
         }
 
-        val center = ImageOps.centerDepth(depth, conf, W, H)
+        val center = ImageOps.centerDepth(depthLive, confLive, W, H)
         lastCenter = center
         val settled = lensState == 0 && (afState == 2 || afState == 4) // mercek duruyor, AF odaklandı
         if (settled && lastFocusD > 0 && !center.isNaN()) { focus.add(lastFocusD, center); if (focus.samples % 10 == 0) focus.fit() }
@@ -435,7 +441,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         } catch (_: NotYetAvailableException) { diag[D_NOCOLOR]++ } catch (_: Exception) { diag[D_NOCOLOR]++ }
         // Kamera görüntüsü alınamazsa renk tamamen 0 kalır: web tarafı bunu "renk yok" sayar (siyah karelerle boyamaz)
 
-        val rec = RecordFormat.Frame(t, pose, W, H, fx, fy, cx, cy, CW, CH, lastFocusD, lensState, afState, center, depth, conf, rgb)
+        val rec = RecordFormat.Frame(t, pose, W, H, fx, fy, cx, cy, CW, CH, lastFocusD, lensState, afState, center, depth, conf, rgb, denseRec)
         if (firstFrameDims == null) firstFrameDims = intArrayOf(W, H)
         frames++
         lastRecPose = pose; lastRecT = t
@@ -452,7 +458,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         keyJob?.let { io.execute(it) }
 
         // Ekrandaki noktalar: çok açıdan doğrulanan harita (havada asılı kalan ölçümler silinir; PointMap.kt)
-        cloud.map.observe(depth, conf, W, H, fx, fy, cx, cy, pose)
+        cloud.map.observe(depthLive, confLive, W, H, fx, fy, cx, cy, pose)
     }
 
     private fun clamp(v: Float): Byte = min(255f, max(0f, v)).toInt().toByte()

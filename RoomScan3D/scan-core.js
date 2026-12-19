@@ -2000,7 +2000,7 @@
     return P;
   }
   const I4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-  function* nativeFrames(buf) {
+  function* nativeFrames(buf, opts = {}) {
     const dv = new DataView(buf instanceof ArrayBuffer ? buf : buf.buffer, buf.byteOffset || 0, buf.byteLength);
     const base = buf.byteOffset || 0, ab = buf instanceof ArrayBuffer ? buf : buf.buffer;
     let o = 0, idx = 0;
@@ -2012,7 +2012,8 @@
       const fx = dv.getFloat32(o + 88, true), fy = dv.getFloat32(o + 92, true), cx = dv.getFloat32(o + 96, true), cy = dv.getFloat32(o + 100, true);
       const CW = dv.getInt32(o + 104, true), CH = dv.getInt32(o + 108, true);
       const focusD = dv.getFloat32(o + 112, true), lensState = dv.getInt32(o + 116, true), afState = dv.getInt32(o + 120, true), centerDepth = dv.getFloat32(o + 124, true);
-      const size = hs + W * H * 3 + CW * CH * 3;
+      const flags = hs >= 132 ? dv.getInt32(o + 128, true) : 0, hasDense = (flags & 1) !== 0;
+      const size = hs + W * H * 3 + CW * CH * 3 + (hasDense ? W * H * 2 : 0);
       if (o + size > dv.byteLength) break; // yarım kalmış son kare
       const d16 = new Uint8Array(ab, base + o + hs, W * H * 2);
       const depth = new Float32Array(W * H), dd = new DataView(d16.buffer, d16.byteOffset, d16.byteLength);
@@ -2026,10 +2027,108 @@
         color = new Uint8Array(CW * CH * 4);
         for (let i = 0; i < CW * CH; i++) { color[i * 4] = rgb[i * 3]; color[i * 4 + 1] = rgb[i * 3 + 1]; color[i * 4 + 2] = rgb[i * 3 + 2]; color[i * 4 + 3] = 255; }
       }
-      yield { index: idx, t, M, W, H, fx, fy, cx, cy, focusD, lensState, afState, centerDepth,
-        frame: { depth, conf, W, H, T: I4, Tinv: I4, P: projFromIntrinsics(W, H, fx, fy, cx, cy), M, color, CW, CH, colorFlip: true } };
+      const frame = { depth, conf, W, H, T: I4, Tinv: I4, P: projFromIntrinsics(W, H, fx, fy, cx, cy), M, color, CW, CH, colorFlip: true, fx, fy };
+      if (hasDense) {
+        // v10.4+: ham derinlik ve ARCore'un yoğun derinliği ayrı kaydedilir; birleştirme burada yapılır (kurallar ya da sinir ağı)
+        const dd2 = new DataView(ab, base + o + hs + W * H * 3 + CW * CH * 3, W * H * 2), dense = new Float32Array(W * H);
+        for (let i = 0; i < W * H; i++) dense[i] = dd2.getUint16(i * 2, true) * 0.001;
+        frame.dense = dense;
+        if (opts.fix !== "none") fixDepth(frame, opts);
+      }
+      yield { index: idx, t, M, W, H, fx, fy, cx, cy, focusD, lensState, afState, centerDepth, frame };
       o += size; idx++;
     }
+  }
+
+  // ---- Derinlik birleştirme: ham (ARCore raw) + yoğun (ARCore full) → füzyona girecek derinlik ve güven ----
+  // Kurallar (v10.3, Kotlin DepthFill ile aynı): ham piksel güveni ≥ rawMin ise ham; yoksa yoğun derinlik
+  // (fillMin–fillMax m) bakışa maxTan'dan dik değilse (kenar rampası değilse) güven fillConf ile doldurulur.
+  const DEPTH_RULES = { rawMin: 40, fillTan: 3.73, fillMin: 0.3, fillMax: 5.0, fillConf: 50 };
+  function fixRules(f, R) {
+    const { W, H, depth, conf, dense } = f, fx = f.fx || f.P[0] * W / 2, fy = f.fy || f.P[5] * H / 2;
+    const dv = (r, c) => dense[r * W + c];
+    for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+      const i = r * W + c;
+      if (depth[i] > 0 && conf[i] >= R.rawMin) continue;
+      depth[i] = 0; conf[i] = 0;
+      const d = dense[i]; if (!(d >= R.fillMin && d <= R.fillMax)) continue;
+      if (c >= 2 && c + 2 < W) { const a = dv(r, c - 2), b = dv(r, c + 2); if (!a || !b || Math.abs(b - a) / 4 > d * R.fillTan / fx) continue; }
+      if (r >= 2 && r + 2 < H) { const a = dv(r - 2, c), b = dv(r + 2, c); if (!a || !b || Math.abs(b - a) / 4 > d * R.fillTan / fy) continue; }
+      depth[i] = d; conf[i] = R.fillConf;
+    }
+  }
+  // DepthFixNet: sanal odalarda (ml/sim.py) ARCore benzeri hatalarla eğitilmiş küçük evrişimli ağ (ml/train.py).
+  // Her piksel için derinlik düzeltmesi + "bu ölçüm doğru mu" olasılığı verir; olasılık eşiği geçen pikseller
+  // güven = olasılık·255 ile füzyona girer. Ağırlıklar ml/depthfix.json.
+  class DepthFixNet {
+    constructor(j) {
+      this.j = j; this.threshold = j.threshold;
+      this.layers = j.layers.map((L) => ({ cin: L.cin, cout: L.cout, k: L.k, dil: L.dil, w: Float32Array.from(L.w), b: Float32Array.from(L.b) }));
+    }
+    _conv(L, src, W, H, relu) {
+      const N = W * H, out = new Float32Array(L.cout * N), { cin, cout, k, dil, w, b } = L, pad = ((k - 1) / 2) * dil;
+      for (let co = 0; co < cout; co++) {
+        const o = out.subarray(co * N, (co + 1) * N); o.fill(b[co]);
+        for (let ci = 0; ci < cin; ci++) {
+          const sp = src.subarray(ci * N, (ci + 1) * N);
+          for (let ky = 0; ky < k; ky++) {
+            const dy = ky * dil - pad, y0 = Math.max(0, -dy), y1 = Math.min(H, H - dy);
+            for (let kx = 0; kx < k; kx++) {
+              const wv = w[((co * cin + ci) * k + ky) * k + kx]; if (wv === 0) continue;
+              const dx = kx * dil - pad, x0 = Math.max(0, -dx), x1 = Math.min(W, W - dx);
+              for (let y = y0; y < y1; y++) {
+                const ro = y * W, rs = (y + dy) * W + dx;
+                for (let x = x0; x < x1; x++) o[ro + x] += wv * sp[rs + x];
+              }
+            }
+          }
+        }
+        if (relu) for (let i = 0; i < N; i++) if (o[i] < 0) o[i] = 0;
+      }
+      return out;
+    }
+    run(raw, conf, dense, W, H) {
+      const N = W * H, x = new Float32Array(5 * N);
+      for (let i = 0; i < N; i++) {
+        x[i] = raw[i] / 4; x[N + i] = raw[i] > 0 ? 1 : 0; x[2 * N + i] = conf[i] / 255; x[3 * N + i] = dense[i] / 4; x[4 * N + i] = dense[i] > 0 ? 1 : 0;
+      }
+      let h = x; const Ls = this.layers;
+      for (let l = 0; l < Ls.length - 1; l++) h = this._conv(Ls[l], h, W, H, true);
+      const cat = new Float32Array(h.length + x.length); cat.set(h); cat.set(x, h.length);
+      return this._conv(Ls[Ls.length - 1], cat, W, H, false); // [düzeltme (log), logit]
+    }
+  }
+  function fixDepth(f, opts = {}) {
+    const net = opts.net || null, R = Object.assign({}, DEPTH_RULES, opts.rules || {});
+    if (net && opts.fix === "hybrid" && net.j.kind === "laplace") {
+      // Karma: kurallar derinliği seçer, ağ yalnızca hata payı büyük (b > eşik) pikselleri ayıklar
+      const { W, H, depth, conf, dense } = f, N = W * H, o = net.run(depth, conf, dense, W, H), th = opts.threshold ?? 0.1;
+      fixRules(f, R);
+      for (let i = 0; i < N; i++) if (depth[i] > 0 && Math.exp(Math.min(2, o[N + i])) > th) { depth[i] = 0; conf[i] = 0; }
+    } else if (net && opts.fix !== "rules") {
+      const { W, H, depth, conf, dense } = f, N = W * H, o = net.run(depth, conf, dense, W, H), th = opts.threshold ?? net.threshold;
+      if (net.j.kind === "laplace") {
+        // ağ her piksel için göreli hata payı b'yi tahmin eder: b ≤ eşik olan ölçümler füzyona girer,
+        // güven (ağırlık) b ile ters orantılı: b = bRef (≈%1) → 255
+        const bRef = net.j.bRef || 0.01;
+        for (let i = 0; i < N; i++) {
+          const base = dense[i] > 0 ? dense[i] : depth[i], b = Math.exp(Math.min(2, Math.max(-6, o[N + i])));
+          if (base > 0 && b <= th) { depth[i] = base * Math.exp(o[i]); conf[i] = Math.max(1, Math.min(255, Math.round((255 * bRef) / b))); }
+          else { depth[i] = 0; conf[i] = 0; }
+        }
+        f.minConf = 1;
+      } else {
+        for (let i = 0; i < N; i++) {
+          const base = dense[i] > 0 ? dense[i] : depth[i];
+          const p = 1 / (1 + Math.exp(-o[N + i]));
+          if (base > 0 && p >= th) { depth[i] = base * Math.exp(o[i]); conf[i] = Math.max(1, Math.round(p * 255)); }
+          else { depth[i] = 0; conf[i] = 0; }
+        }
+        f.minConf = Math.max(1, Math.floor(th * 255));
+      }
+    } else fixRules(f, R);
+    delete f.dense;
+    return f;
   }
 
   // Odak → mesafe raporu: odak sabitlenmiş karelerde mercek diyoptrisi ile merkezdeki ARCore derinliği.
@@ -2470,7 +2569,7 @@
     mul4, perspective, lookAt, invertRigid, unprojectToView, transformPoint,
     TSDFVolume, blockOwner, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
     writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, triangulate,
-    projFromIntrinsics, nativeFrames, focusReport, RoomTracker,
+    projFromIntrinsics, nativeFrames, focusReport, RoomTracker, DepthFixNet, fixDepth, DEPTH_RULES,
     SplatBuilder, buildSplats, fillSplatHoles, splatsFromMesh, writeSplatPLY, parseSplatPLY, colmapModel, zipStore, crc32, encodePNG, sharpness,
   };
 });

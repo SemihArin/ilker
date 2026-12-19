@@ -8,7 +8,9 @@ const C = require("../scan-core.js");
 const { makeNativeRecording } = require("./native-rec.js");
 
 (async () => {
-  const rec = makeNativeRecording();
+  // NN=1: v10.4 kaydı (ham + yoğun derinlik ayrı) ve sinir ağı ayıklaması açık
+  const NN = process.env.NN === "1";
+  const rec = makeNativeRecording({ dense: NN });
   const files = new Map();
   const id = "tarama_test";
   const keys = rec.keys.map((k, i) => {
@@ -34,6 +36,7 @@ const { makeNativeRecording } = require("./native-rec.js");
     const b = files.get(f); if (!b) return route.fulfill({ status: 404, body: "" });
     route.fulfill({ status: 200, body: b, contentType: f.endsWith(".json") ? "application/json" : f.endsWith(".png") ? "image/png" : "application/octet-stream" });
   });
+  if (NN) await page.addInitScript(() => localStorage.setItem("rs3d", JSON.stringify({ nn: true })));
   await page.addInitScript(({ id, meta }) => {
     const saved = (window.__saved = []); let cur = null;
     window.RoomScanNative = {
@@ -72,6 +75,7 @@ const { makeNativeRecording } = require("./native-rec.js");
   console.log("Odak notu:", fm && fm[0]);
   assert(fm && +fm[1] < 5, "odak raporu notu");
   assert(notes.includes("Yerel tarama: Xiaomi Test"), "yerel tarama notu");
+  if (NN) assert(notes.includes("sinir ağıyla ayıklandı"), "sinir ağı notu");
   const sp = await page.evaluate(() => ({ n: current.splats.count, keys: current.keys.length, view: current.view, Pc: !!current.keys[0].Pc })); // eslint-disable-line no-undef
   console.log("Splat:", sp);
   assert(sp.n > 100000 && sp.keys === keys.length && sp.view === "foto" && sp.Pc, "splatlar");
