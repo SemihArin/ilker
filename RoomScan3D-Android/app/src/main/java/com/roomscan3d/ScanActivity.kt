@@ -257,7 +257,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             }
         } else {
             trackMsg = ""
-            if (scanning && !finishing) try { process(frame, cam) } catch (e: Exception) { trackMsg = "Hata: ${e.message}" }
+            // hata kalıcı tutulur ve ekranda gösterilir (eskiden bir sonraki karede siliniyordu, görünmüyordu)
+            if (scanning && !finishing) try { process(frame, cam) } catch (e: Exception) { diag[D_ERR]++; lastErr = "${e.javaClass.simpleName}: ${e.message ?: ""} @ ${e.stackTrace.firstOrNull()?.let { "${it.fileName}:${it.lineNumber}" } ?: ""}" }
             cam.getProjectionMatrix(proj, 0, 0.05f, 50f); cam.getViewMatrix(view, 0)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
             cloud.draw(mvp, viewH * 0.006f)
@@ -275,6 +276,10 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         else sb.append(" (kalibrasyon: ${focus.samples}/12 örnek)")
         if (room) sb.append("\nSanal oda: ${when (liveState) { "ok" -> "takipte"; "pending" -> "fark doğrulanıyor"; "lost" -> "KONUM KAYBOLDU"; "init" -> "oda kuruluyor"; else -> "hazırlanıyor" }} $liveInfo · ${cloud.size} nokta")
         else sb.append("\n${cloud.size} doğrulanmış nokta (${cloud.map.count - cloud.size} aday, ${cloud.map.removed} boşlukta kalan silindi)")
+        if (scanning && frames == 0) {
+            sb.append("\nTanı (kip ${depthModeName.ifEmpty { "?" }}): ham derinlik yok ${diag[D_NORAW]} · aynı derinlik ${diag[D_STALE]} · hızlı ${diag[D_FAST]} · hareketsiz ${diag[D_STILL]} · güven yok ${diag[D_NOCONF]} · hata ${diag[D_ERR]}")
+        }
+        if (lastErr.isNotEmpty() && (frames == 0 || diag[D_ERR] > 0)) sb.append("\nHata: $lastErr")
         hud.text = sb.toString()
         resumeBtn?.visibility = if (liveState == "lost" && liveLost > 25) android.view.View.VISIBLE else android.view.View.GONE
         warn.text = when {
@@ -293,6 +298,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         val pose = FloatArray(16); cam.pose.toMatrix(pose, 0)
         prevPose?.let { omega = motion(it, pose, t - prevT).first }
         prevPose = pose; prevT = t
+        poseHist.addLast(frame.timestamp to pose); if (poseHist.size > 60) poseHist.removeFirst()
 
         // Odak meta verisi (her karede)
         var lensState = -1; var afState = -1
@@ -310,34 +316,58 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             afState = md.getByte(ImageMetadata.CONTROL_AF_STATE).toInt()
         } catch (_: Exception) {}
 
-        val depthImg = try { frame.acquireRawDepthImage16Bits() } catch (e: NotYetAvailableException) { return }
+        // Ham derinlik; yoksa (yoğun kipte) ARCore'un yoğun derinliği. Atlanan her karenin nedeni sayılır (ekranda tanı).
+        var dense = false
+        var depthImg: Image? = try { frame.acquireRawDepthImage16Bits() }
+            catch (e: NotYetAvailableException) { diag[D_NORAW]++; null }
+            catch (e: Exception) { diag[D_ERR]++; lastErr = "ham derinlik: ${e.javaClass.simpleName} ${e.message ?: ""}"; null }
+        if (depthImg == null && depthModeName.startsWith("automatic")) {
+            depthImg = try { frame.acquireDepthImage16Bits() } catch (_: Exception) { null }
+            dense = depthImg != null
+        }
+        if (depthImg == null) return
         try {
-            // Yalnızca BU karede ölçülmüş taze derinlik: zaman damgası kareninkinden farklıysa ARCore eski derinliği
-            // telefonun hareketine göre yeniden izdüşürmüştür (ARCore Raw Depth belgesi) — hareket hâlinde
-            // yanlış yere düşen, havada asılı noktaların bir kaynağı.
-            if (depthImg.timestamp != frame.timestamp || depthImg.timestamp == lastDepthTs) return
+            // Aynı derinlik görüntüsü bir daha yazılmaz. ARCore derinliği kameradan daha seyrek ve biraz gecikmeli
+            // üretir: görüntünün zaman damgasındaki kamera pozu geçmişten alınır (yoksa güncel poz).
+            if (depthImg.timestamp == lastDepthTs) { diag[D_STALE]++; return }
             lastDepthTs = depthImg.timestamp
-            if (omega > 2.0f) return // çok hızlı dönüş (~115°/sn): düşük güvenli pikseller zaten elenir
-            // Hareketsizken aynı görüntüyü tekrar tekrar yazma: 2 cm, 2° ya da 0,25 sn
+            val dpose = poseAt(depthImg.timestamp) ?: pose
+            if (omega > 2.0f) { diag[D_FAST]++; return } // çok hızlı dönüş (~115°/sn)
+            // Hareketsizken aynı görüntüyü tekrar tekrar yazma: 2 cm, 2° ya da 0,15 sn
             lastRecPose?.let { lp ->
-                val (ang, _) = motion(lp, pose, 1.0)
-                val mv = kotlin.math.sqrt((pose[12] - lp[12]) * (pose[12] - lp[12]) + (pose[13] - lp[13]) * (pose[13] - lp[13]) + (pose[14] - lp[14]) * (pose[14] - lp[14]))
-                if (mv < 0.02f && ang < 0.035f && t - lastRecT < 0.15) return
+                val (ang, _) = motion(lp, dpose, 1.0)
+                val mv = kotlin.math.sqrt((dpose[12] - lp[12]) * (dpose[12] - lp[12]) + (dpose[13] - lp[13]) * (dpose[13] - lp[13]) + (dpose[14] - lp[14]) * (dpose[14] - lp[14]))
+                if (mv < 0.02f && ang < 0.035f && t - lastRecT < 0.15) { diag[D_STILL]++; return }
             }
-            val confImg = try { frame.acquireRawDepthConfidenceImage() } catch (e: NotYetAvailableException) { return }
-            val full = if (depthModeName == "automatic+raw") try { frame.acquireDepthImage16Bits() } catch (_: Exception) { null } else null
-            try { confImg.use { record(frame, cam, t, pose, depthImg, it, lensState, afState, full) } } finally { full?.close() }
+            val confImg = if (dense) null else try { frame.acquireRawDepthConfidenceImage() } catch (_: Exception) { diag[D_NOCONF]++; null }
+            val full = if (!dense && depthModeName == "automatic+raw") try { frame.acquireDepthImage16Bits() } catch (_: Exception) { null } else null
+            try { record(frame, cam, t, dpose, depthImg, confImg, lensState, afState, full, dense) }
+            finally { full?.close(); confImg?.close() }
         } finally { depthImg.close() }
     }
 
-    private fun record(frame: Frame, cam: Camera, t: Double, pose: FloatArray, depthImg: Image, confImg: Image, lensState: Int, afState: Int, full: Image? = null) {
+    // Kamera pozu geçmişi (zaman damgası → poz): gecikmeli derinlik görüntüsünü doğru pozla eşlemek için
+    private val poseHist = ArrayDeque<Pair<Long, FloatArray>>()
+    private fun poseAt(ts: Long): FloatArray? { for ((k, v) in poseHist) if (k == ts) return v; return null }
+
+    // Tanı sayaçları: kayıt neden ilerlemiyor?
+    private val diag = IntArray(6)
+    private val D_NORAW = 0; private val D_STALE = 1; private val D_FAST = 2; private val D_STILL = 3; private val D_NOCONF = 4; private val D_ERR = 5
+    @Volatile private var lastErr = ""
+
+    private fun record(frame: Frame, cam: Camera, t: Double, pose: FloatArray, depthImg: Image, confImg: Image?, lensState: Int, afState: Int, full: Image? = null, dense: Boolean = false) {
         val W = depthImg.width; val H = depthImg.height
         val dp = depthImg.planes[0]
         val depth = ShortArray(W * H)
         ImageOps.copyPlane16(dp.buffer, dp.rowStride, dp.pixelStride, W, H, depth) // toplu kopya (piksel başına çağrı yok)
-        val cp = confImg.planes[0]
         val conf = ByteArray(W * H)
-        ImageOps.copyPlane8(cp.buffer, cp.rowStride, cp.pixelStride, W, H, conf)
+        if (confImg != null && confImg.width == W && confImg.height == H) {
+            val cp = confImg.planes[0]; ImageOps.copyPlane8(cp.buffer, cp.rowStride, cp.pixelStride, W, H, conf)
+        } else {
+            // güven görüntüsü yok (yoğun derinlik ya da cihaz vermiyor): geçerli piksellere orta güven
+            val q: Byte = if (dense) 120 else (200).toByte()
+            for (i in 0 until W * H) if (depth[i].toInt() != 0) conf[i] = q
+        }
         // Sanal oda: ham derinliğin boş ya da güvensiz pikselleri ARCore'un yoğun (düzgünleştirilmiş) derinliğiyle doldurulur.
         // Güven 50/255 → füzyonda düşük ağırlık; gerçek ölçüm olan ham piksel her zaman önceliklidir.
         if (full != null && full.width == W && full.height == H) {

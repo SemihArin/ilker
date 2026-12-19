@@ -164,8 +164,11 @@ haritalanmış duvarların görünmesi gerekir. Gerçek bir telefonda henüz den
   ("uçan") pikseller ve ARCore'un tahminle doldurduğu derinlik noktaya dönüşmez. Renk: turuncu = 2 konumdan,
   yeşil = 5+ konumdan doğrulandı. Sentetik odada (derinliğin %3'ü hatalı): eski yöntemde noktaların %23'ü
   duvardan 10 cm'den uzakta, yeni haritada %0.
-- **Yalnızca taze derinlik:** ARCore, yeni derinlik hesaplamadığı karelerde eskisini telefonun hareketine göre
-  yeniden izdüşürür. Artık yalnızca zaman damgası kareninkiyle aynı olan (o karede ölçülmüş) derinlik kaydedilir.
+- **Derinlik–poz eşlemesi (v10.1):** v10'da yalnızca zaman damgası kameranınkiyle birebir aynı olan derinlik
+  kaydediliyordu; bir telefonda bu hiç tutmadı ve kayıt 0 karede kaldı. Artık her yeni derinlik görüntüsü alınır ve
+  kendi zaman damgasındaki kamera pozuyla (son 60 karelik poz geçmişinden) eşlenir. Ham derinlik gelmezse yoğun
+  derinliğe geçilir, güven görüntüsü gelmezse orta güven verilir. Kayıt 0 karede kalırsa ekranda nedeni
+  (ham derinlik yok / aynı derinlik / hızlı / hareketsiz / güven yok / hata) sayılarla görünür.
 - **Durmadan kayıt:** derinlik kaydı yalnızca çok hızlı dönüşte (> ~115°/sn) durur (önce 70°/sn); "çok hızlı"
   uyarısı yine 70°/sn'de çıkar. Hareketsizken kare aralığı 0,25 → 0,15 sn.
 - **Durmadan fotoğraf:** anahtar kare artık telefonun yavaşlamasını ve odağın oturmasını beklemiyor: her yeni bakış
