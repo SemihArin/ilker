@@ -40,7 +40,7 @@ function liveFrame(b64) {
   for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
   for (const r of C.nativeFrames(u8)) {
     const f = r.frame; f.t = r.t;
-    worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.conf.buffer, f.color.buffer]);
+    worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.conf.buffer].concat(f.color ? [f.color.buffer] : []));
   }
 }
 window.liveFrame = liveFrame;

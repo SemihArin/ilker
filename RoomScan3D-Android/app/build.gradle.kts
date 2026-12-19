@@ -10,8 +10,8 @@ android {
         applicationId = "com.roomscan3d"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "10.2"
+        versionCode = 13
+        versionName = "10.3"
     }
     signingConfigs {
         // Sabit (paylaşılan) hata ayıklama anahtarı: yeni sürüm eskisinin üstüne kurulabilsin. Gizli değildir.

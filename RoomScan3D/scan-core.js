@@ -2019,8 +2019,13 @@
       for (let i = 0; i < W * H; i++) depth[i] = dd.getUint16(i * 2, true) * 0.001;
       const conf = new Uint8Array(ab, base + o + hs + W * H * 2, W * H).slice();
       const rgb = new Uint8Array(ab, base + o + hs + W * H * 3, CW * CH * 3);
-      const color = new Uint8Array(CW * CH * 4);
-      for (let i = 0; i < CW * CH; i++) { color[i * 4] = rgb[i * 3]; color[i * 4 + 1] = rgb[i * 3 + 1]; color[i * 4 + 2] = rgb[i * 3 + 2]; color[i * 4 + 3] = 255; }
+      // Telefon o karede kamera görüntüsünü alamadıysa renk tamamen 0'dır: renk yok sayılır (siyah lekelerle boyanmaz)
+      let any = 0; for (let i = 0; i < rgb.length && !any; i++) any = rgb[i];
+      let color = null;
+      if (any) {
+        color = new Uint8Array(CW * CH * 4);
+        for (let i = 0; i < CW * CH; i++) { color[i * 4] = rgb[i * 3]; color[i * 4 + 1] = rgb[i * 3 + 1]; color[i * 4 + 2] = rgb[i * 3 + 2]; color[i * 4 + 3] = 255; }
+      }
       yield { index: idx, t, M, W, H, fx, fy, cx, cy, focusD, lensState, afState, centerDepth,
         frame: { depth, conf, W, H, T: I4, Tinv: I4, P: projFromIntrinsics(W, H, fx, fy, cx, cy), M, color, CW, CH, colorFlip: true } };
       o += size; idx++;

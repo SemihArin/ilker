@@ -278,7 +278,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         if (room) sb.append("\nSanal oda: ${when (liveState) { "ok" -> "takipte"; "pending" -> "fark doğrulanıyor"; "lost" -> "KONUM KAYBOLDU"; "init" -> "oda kuruluyor"; else -> "hazırlanıyor" }} $liveInfo · ${cloud.size} nokta")
         else sb.append("\n${cloud.size} doğrulanmış nokta (${cloud.map.count - cloud.size} aday, ${cloud.map.removed} boşlukta kalan silindi)")
         if (scanning && frames == 0) {
-            sb.append("\nTanı (kip ${depthModeName.ifEmpty { "?" }}): ham derinlik yok ${diag[D_NORAW]} · aynı derinlik ${diag[D_STALE]} · hızlı ${diag[D_FAST]} · hareketsiz ${diag[D_STILL]} · güven yok ${diag[D_NOCONF]} · hata ${diag[D_ERR]}")
+            sb.append("\nTanı (kip ${depthModeName.ifEmpty { "?" }}): ham derinlik yok ${diag[D_NORAW]} · aynı derinlik ${diag[D_STALE]} · hızlı ${diag[D_FAST]} · hareketsiz ${diag[D_STILL]} · güven yok ${diag[D_NOCONF]} · hata ${diag[D_ERR]} · renk yok ${diag[D_NOCOLOR]} · kenar rampası ${diag[D_RAMP]}")
         }
         if (lastErr.isNotEmpty() && (frames == 0 || diag[D_ERR] > 0)) sb.append("\nHata: $lastErr")
         hud.text = sb.toString()
@@ -349,8 +349,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
 
 
     // Tanı sayaçları: kayıt neden ilerlemiyor?
-    private val diag = IntArray(6)
-    private val D_NORAW = 0; private val D_STALE = 1; private val D_FAST = 2; private val D_STILL = 3; private val D_NOCONF = 4; private val D_ERR = 5
+    private val diag = IntArray(8)
+    private val D_NORAW = 0; private val D_STALE = 1; private val D_FAST = 2; private val D_STILL = 3; private val D_NOCONF = 4; private val D_ERR = 5; private val D_RAMP = 6; private val D_NOCOLOR = 7
     @Volatile private var lastErr = ""
 
     private fun record(frame: Frame, cam: Camera, t: Double, pose: FloatArray, depthImg: Image, confImg: Image?, lensState: Int, afState: Int, full: Image? = null, dense: Boolean = false) {
@@ -366,23 +366,20 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             val q: Byte = if (dense) 120 else (200).toByte()
             for (i in 0 until W * H) if (depth[i].toInt() != 0) conf[i] = q
         }
-        // Sanal oda: ham derinliğin boş ya da güvensiz pikselleri ARCore'un yoğun (düzgünleştirilmiş) derinliğiyle doldurulur.
-        // Güven 50/255 → füzyonda düşük ağırlık; gerçek ölçüm olan ham piksel her zaman önceliklidir.
-        if (full != null && full.width == W && full.height == H) {
-            val fp = full.planes[0]
-            val dense = ShortArray(W * H); ImageOps.copyPlane16(fp.buffer, fp.rowStride, fp.pixelStride, W, H, dense)
-            for (i in 0 until W * H) {
-                if (depth[i].toInt() != 0 && (conf[i].toInt() and 255) >= 40) continue
-                val d = dense[i].toInt() and 0xffff
-                if (d in 300..5000) { depth[i] = d.toShort(); conf[i] = 50 }
-            }
-        }
-
         // Derinlik görüntüsü GPU doku görüntüsüyle hizalı: doku iç parametreleri derinlik çözünürlüğüne ölçeklenir
         val ti = cam.textureIntrinsics
         val tdim = ti.imageDimensions; val tf = ti.focalLength; val tp = ti.principalPoint
         val sx = W.toFloat() / tdim[0]; val sy = H.toFloat() / tdim[1]
         val fx = tf[0] * sx; val fy = tf[1] * sy; val cx = tp[0] * sx; val cy = tp[1] * sy
+
+        // Ham derinliğin boş ya da güvensiz pikselleri (dokusuz yüzey) ARCore'un yoğun derinliğiyle doldurulur (güven 50 →
+        // düşük ağırlık). Yoğun derinlik nesne kenarlarında ön ve arka yüzey arasında yumuşak bir RAMPA çizer: bu rampalar
+        // odada havada duran eğik "perde" yüzeyler üretiyordu → bakışa neredeyse paralel (>75°) eğimli dolgu atılır.
+        if (full != null && full.width == W && full.height == H) {
+            val fp = full.planes[0]
+            val dense = ShortArray(W * H); ImageOps.copyPlane16(fp.buffer, fp.rowStride, fp.pixelStride, W, H, dense)
+            diag[D_RAMP] += DepthFill.fill(depth, conf, dense, W, H, fx, fy)
+        }
 
         val center = ImageOps.centerDepth(depth, conf, W, H)
         lastCenter = center
@@ -435,7 +432,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                     }
                 }
             }
-        } catch (_: NotYetAvailableException) {} catch (_: Exception) {}
+        } catch (_: NotYetAvailableException) { diag[D_NOCOLOR]++ } catch (_: Exception) { diag[D_NOCOLOR]++ }
+        // Kamera görüntüsü alınamazsa renk tamamen 0 kalır: web tarafı bunu "renk yok" sayar (siyah karelerle boyamaz)
 
         val rec = RecordFormat.Frame(t, pose, W, H, fx, fy, cx, cy, CW, CH, lastFocusD, lensState, afState, center, depth, conf, rgb)
         if (firstFrameDims == null) firstFrameDims = intArrayOf(W, H)

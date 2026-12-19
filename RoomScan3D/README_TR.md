@@ -13,6 +13,13 @@ derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek m
 (SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
 3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
 
+## İkinci gerçek tarama (v10.3)
+
+v10.2 ile oda bütünüyle çıktı (üstten dikdörtgen oda belirgin), ama iki kusur vardı:
+
+- **Havada eğik "perde" yüzeyler:** ARCore'un yoğun derinliği nesne kenarlarında ön ve arka yüzey arasında yumuşak bir rampa çizer (düzgünleştirme). Bu rampalar odanın dışına doğru açılan eğik yüzeyler oluşturuyordu. Artık bakışa 75°'den daha eğik dolgu pikselleri atılıyor; 60°'lik gerçek eğik yüzeyler (uzak zemin) korunuyor (birim testi). Ham derinlik pikselleri bu süzgeçten etkilenmez.
+- **Duvarlardaki koyu kareler:** telefon bir karede kamera görüntüsünü veremeyince o karenin rengi tamamen siyah kalıyor ve modelin rengine karışıyordu. Artık böyle karelerin yalnızca derinliği kullanılıyor.
+
 ## Gerçek telefon verisine göre düzeltme (v10.2)
 
 İlk gerçek tarama (Redmi Note 12 Pro) çok seyrek çıktı. ARCore belgeleri ve resmi `raw_depth_java` örneği okunup şunlar uygulandı:

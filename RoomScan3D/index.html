@@ -488,7 +488,7 @@ async function importNative(id) {
         f.key = { blob, CW: k.W, CH: k.H, Pc: C.projFromIntrinsics(k.W, k.H, k.fx, k.fy, k.cx, k.cy), sharp: k.sharp };
       }
       AR.pending = (AR.pending || 0) + 1;
-      worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.color.buffer, f.conf.buffer]);
+      worker.postMessage({ type: "frame", frame: f }, [f.depth.buffer, f.conf.buffer].concat(f.color ? [f.color.buffer] : []));
       while (AR.pending > 6) await new Promise((res) => (AR.slotFree = res)); // işçi kuyruğu belleği şişirmesin (işçi bir kare bitirince uyanır)
       if (++n % 15 === 0) { busy(`Derinlik birleştiriliyor: ${n} / ${meta.frames} kare`); await new Promise((res) => setTimeout(res, 0)); }
     }

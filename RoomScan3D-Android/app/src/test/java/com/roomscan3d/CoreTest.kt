@@ -216,4 +216,29 @@ class CoreTest {
         assertTrue("doğrulanan haritada havada nokta %1'in altında", floating * 100 < vis)
         assertTrue("duvarların çoğu gösterilmeli", vis > naive.size - naiveFloat - (naive.size / 3))
     }
+
+    @Test fun depthFillRejectsEdgeRamps() {
+        // 160×120, fx=fy=130. Sol yarı 1,5 m'de düz duvar, sağ yarı 3 m; yoğun derinlik arada 6 piksellik yumuşak rampa çiziyor.
+        // Alt bant: 60° eğik zemin benzeri gerçek eğik yüzey (kabul edilmeli). Ham derinlik hiç yok (beyaz duvar).
+        val W = 160; val H = 120; val f = 130f
+        val dense = ShortArray(W * H); val depth = ShortArray(W * H); val conf = ByteArray(W * H)
+        for (r in 0 until H) for (c in 0 until W) {
+            val d = if (r >= 80) 2000.0 + (c - 80) * 2000.0 * Math.tan(Math.toRadians(60.0)) / f / 4.0
+                    else if (c < 77) 1500.0 else if (c > 83) 3000.0 else 1500.0 + (c - 77) * 1500.0 / 6.0
+            dense[r * W + c] = d.toInt().toShort()
+        }
+        val ramps = DepthFill.fill(depth, conf, dense, W, H, f, f)
+        var rampFilled = 0; var flatFilled = 0; var slopeFilled = 0
+        for (r in 3 until 77) { for (c in 78..82) if (depth[r * W + c].toInt() != 0) rampFilled++; for (c in 10..60) if (depth[r * W + c].toInt() != 0) flatFilled++ }
+        for (r in 83 until 117) for (c in 10..150) if (depth[r * W + c].toInt() != 0) slopeFilled++
+        assertEquals(0, rampFilled)
+        assertEquals(74 * 51, flatFilled)
+        assertTrue("60° eğik yüzey korunmalı: $slopeFilled", slopeFilled > 34 * 141 * 0.95)
+        assertTrue(ramps > 0)
+        assertEquals(50, conf[20 * W + 20].toInt())
+        // Güvenli ham piksel korunur
+        depth.fill(0); conf.fill(0); depth[5] = 1234; conf[5] = 200.toByte()
+        DepthFill.fill(depth, conf, dense, W, H, f, f)
+        assertEquals(1234, depth[5].toInt())
+    }
 }

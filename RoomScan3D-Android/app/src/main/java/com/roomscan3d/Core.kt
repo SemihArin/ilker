@@ -103,6 +103,32 @@ object RecordFormat {
     }
 }
 
+object DepthFill {
+    /**
+     * Ham derinliği (mm) yoğun derinlikle doldurur: ham piksel yoksa ya da güveni < 40 ise ve yoğun değer 0,3–5 m ise.
+     * Bakış ışınına >75° eğik yoğun pikseller (kenar rampası) atlanır. Dönüş: atlanan rampa pikseli sayısı.
+     */
+    fun fill(depth: ShortArray, conf: ByteArray, dense: ShortArray, W: Int, H: Int, fx: Float, fy: Float, maxTan: Float = 3.73f): Int {
+        var ramps = 0
+        fun dv(r: Int, c: Int) = dense[r * W + c].toInt() and 0xffff
+        for (r in 0 until H) for (c in 0 until W) {
+            val i = r * W + c
+            if (depth[i].toInt() != 0 && (conf[i].toInt() and 255) >= 40) continue
+            val d = dv(r, c)
+            if (d !in 300..5000) continue
+            // ±2 piksel merkezi fark → piksel başına derinlik değişimi; eğik yüzeyde |∂d/∂u| ≈ d·tanθ / f
+            var bad = false
+            if (c >= 2 && c + 2 < W) { val a = dv(r, c - 2); val b = dv(r, c + 2)
+                if (a == 0 || b == 0 || kotlin.math.abs(b - a) / 4f > d * maxTan / fx) bad = true }
+            if (!bad && r >= 2 && r + 2 < H) { val a = dv(r - 2, c); val b = dv(r + 2, c)
+                if (a == 0 || b == 0 || kotlin.math.abs(b - a) / 4f > d * maxTan / fy) bad = true }
+            if (bad) { ramps++; continue }
+            depth[i] = d.toShort(); conf[i] = 50
+        }
+        return ramps
+    }
+}
+
 object ImageOps {
     /** YUV_420_888 düzlemlerinden NV21 (JPEG kodlayıcı için). Satır ve piksel adımları ne olursa olsun çalışır. */
     fun toNV21(
