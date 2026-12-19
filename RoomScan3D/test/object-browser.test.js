@@ -23,7 +23,8 @@ const { makeOrbit } = require("./object-scene.js");
     }, { raw: Buffer.from(v.rgba).toString("base64"), W: v.W, H: v.H });
     const file = `keys/k${String(i + 1).padStart(5, "0")}.jpg`;
     files.set(file, Buffer.from(b64, "base64"));
-    keys.push({ frame: i, file, W: v.W, H: v.H, fx: v.fx, fy: v.fy, cx: v.cx, cy: v.cy, sharp: 100, pose: Array.from(v.M) });
+    // merkez derinliği: v10.5'te nesne küresini birkaç cm'ye küçülten durum (ön yüz ≈ eksen kesişimi)
+    keys.push({ frame: i, file, W: v.W, H: v.H, fx: v.fx, fy: v.fy, cx: v.cx, cy: v.cy, sharp: 100, pose: Array.from(v.M), centerDepth: 0.39 });
   }
   await enc.close();
   console.log(`  ${keys.length} JPEG hazır`);
@@ -65,6 +66,13 @@ const { makeOrbit } = require("./object-scene.js");
   assert.strictEqual(await page.evaluate(() => window.__mode), "object");
   let lastBusy = "";
   const poll = setInterval(async () => { try { const b = await page.textContent("#busy"); if (b !== lastBusy) { lastBusy = b; if (/haritası \d+\/\d+ \(/.test(b) || /konum/i.test(b)) process.stdout.write("  · " + b + "\n"); } } catch {} }, 4000);
+  // işlem ekranı: fotoğraflar konumlarında, kabartmalar birikiyor
+  await page.waitForFunction(() => typeof AR !== "undefined" && AR.procView && AR.procView.relief.length >= 10, null, { timeout: 900000, polling: 500 });
+  const pv = await page.evaluate(() => ({ cams: AR.procView.cams.length, thumbs: AR.procView.thumbs.length, sparse: AR.procView.sparse ? AR.procView.sparse.length / 3 : 0, relief: AR.procView.relief.length, steps: document.querySelector("#procSteps").textContent, vis: !document.querySelector("#proc").classList.contains("hidden") }));
+  console.log("  işlem ekranı:", JSON.stringify(pv));
+  assert(pv.vis && pv.cams === 40 && pv.thumbs === 40 && pv.sparse > 100 && pv.relief >= 10, "işlem ekranı görselleştirmesi");
+  assert(/✓ Noktalar eşleştiriliyor/.test(pv.steps), "konum adımı tamamlandı olarak işaretli");
+  await page.screenshot({ path: (process.env.SHOT || "/tmp/object-browser.png").replace(/\.png$/, "_proc.png") });
   await page.waitForFunction(() => !document.querySelector("#result").classList.contains("hidden") || window.__failed, null, { timeout: 1500000, polling: 2000 });
   clearInterval(poll);
   const dims = await page.textContent("#dims"), notes = await page.textContent("#dimsNote"), log = await page.textContent("#log");
@@ -77,6 +85,8 @@ const { makeOrbit } = require("./object-scene.js");
   // boyut: nesne kutusu 0.16 m genişlik civarı (masa diski dahil 0.36 m çap); yükseklik > 10 cm
   const tri = await page.evaluate(() => current.mesh.tcount);
   assert(tri > 20000, "yeterince ayrıntılı model: " + tri);
+  const span = await page.evaluate(() => { const p = current.mesh.pos; let a = Infinity, b = -Infinity; for (let i = 0; i < p.length; i += 3) { a = Math.min(a, p[i]); b = Math.max(b, p[i]); } return b - a; });
+  assert(span > 0.25, "nesne kesilmemeli (genişlik " + span.toFixed(3) + " m)");
   // doğruluk: köşeler gerçek yüzeye yakın mı?
   const pos = await page.evaluate(() => { const p = current.mesh.pos, out = []; const st = Math.max(1, Math.floor(p.length / 3 / 4000)); for (let i = 0; i < p.length / 3; i += st) out.push([p[i * 3], p[i * 3 + 1], p[i * 3 + 2]]); return out; });
   const d = pos.map((X) => sc.surfDist(X)).sort((a, b) => a - b);

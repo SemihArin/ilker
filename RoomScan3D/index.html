@@ -26,6 +26,8 @@ body{background:radial-gradient(ellipse at 50% -20%,#18314b,var(--bg) 60%);font:
 .metric b{display:block;font-size:18px}.metric small{color:var(--muted)}
 .view{position:relative;background:#05090f;overflow:hidden;touch-action:none}
 .view canvas,.view video{width:100%;height:100%;display:block;object-fit:cover}
+.procRow{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 12px 0}.procRow figure{margin:0}.procRow canvas{width:100%;background:#05090f;border-radius:8px;display:block}.procRow figcaption{font-size:11px;color:var(--muted);padding-top:3px}
+.steps{margin:0;padding:10px 12px 14px 34px;font-size:13px;line-height:1.7}.steps li.done{color:#7ee2a8}.steps li.run{color:#fff;font-weight:600}.steps li.todo{color:var(--muted)}.steps small{color:var(--muted);font-weight:400}
 .overlayTag{position:absolute;left:10px;bottom:10px;background:#05090dcc;padding:6px 9px;border-radius:8px;font-size:11px;color:#c8d8e8;pointer-events:none}
 label.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0}
 select,input[type=text]{background:#0a1220;color:#edf6ff;border:1px solid var(--line);border-radius:8px;padding:7px}
@@ -152,6 +154,19 @@ table.walls td:last-child{color:var(--muted)}
   </div>
 </section>
 
+<!-- ================= NESNE MODELİ: İŞLEM SÜRECİ ================= -->
+<section id="proc" class="hidden">
+  <div class="panel">
+    <div class="head"><span>Nesne modeli oluşturuluyor</span><span class="small" id="procPct"></span></div>
+    <div class="view" style="height:min(52vh,440px)"><canvas id="procCv" style="width:100%;height:100%;display:block"></canvas><div class="overlayTag" id="procTag">Fotoğraflar okunuyor…</div></div>
+    <div class="procRow">
+      <figure><canvas id="procPhoto" width="320" height="240"></canvas><figcaption id="procPhotoCap">Fotoğraf</figcaption></figure>
+      <figure><canvas id="procDepth" width="320" height="240"></canvas><figcaption id="procDepthCap">Kabartma (derinlik haritası): açık = yakın</figcaption></figure>
+    </div>
+    <ol class="steps" id="procSteps"></ol>
+  </div>
+</section>
+
 <!-- ================= FOTOĞRAF MODU ================= -->
 <section id="photo" class="hidden">
   <div class="panel">
@@ -206,7 +221,7 @@ $("#optVoxel").value = String(settings.voxel); $("#optRange").value = String(set
 for (const [id, key, conv] of [["#optObj", "obj", String], ["#optVoxel", "voxel", Number], ["#optRange", "range", Number], ["#optFlip", "flip", null], ["#optRaw", "raw", null], ["#optNN", "nn", null]])
   $(id).onchange = (e) => { settings[key] = conv ? conv(e.target.value) : e.target.checked; localStorage.setItem("rs3d", JSON.stringify(settings)); };
 
-function show(id) { for (const s of ["#home", "#result", "#photo"]) $(s).classList.toggle("hidden", s !== id); scrollTo(0, 0); }
+function show(id) { for (const s of ["#home", "#result", "#photo", "#proc"]) $(s).classList.toggle("hidden", s !== id); scrollTo(0, 0); }
 function setStatus(t) { $("#status").textContent = t; }
 function log(t) { $("#log").textContent = t; }
 const fmtM = (v) => v.toLocaleString("tr-TR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " m";
@@ -533,15 +548,87 @@ async function decodePhoto(blob, width) {
   if (bmp !== bmp0) bmp.close(); bmp0.close();
   return { rgba, W, H, W0, H0 };
 }
+// İşlem süreci görselleştirmesi: fotoğraflar çekildikleri yerde (küçük resim), eşleşen noktalar, her fotoğrafın
+// kabartması (derinlik haritasından renkli noktalar) birikerek görünür. 2D tuvalde basit perspektif çizim.
+const PROC_STEPS = [["read", "Fotoğraflar okunuyor"], ["poses", "Noktalar eşleştiriliyor, fotoğraflar konumuna yerleştiriliyor"], ["relief", "Her fotoğraftan kabartma (derinlik haritası)"], ["merge", "Birbirine benzeyen kabartmalar birleştiriliyor"], ["mesh", "Yüzey ve fotoğraflardan renk"]];
+function makeProcView() {
+  const cv = $("#procCv"), P = { cams: [], thumbs: [], before: null, sparse: null, relief: [], nRelief: 0, center: [0, 0, 0], radius: 0.3, yaw: 0, pitch: 0.45, drag: null, auto: true, step: "read", info: {}, active: -1 };
+  cv.onpointerdown = (e) => { P.drag = [e.clientX, e.clientY]; P.auto = false; cv.setPointerCapture(e.pointerId); };
+  cv.onpointermove = (e) => { if (!P.drag) return; P.yaw += (e.clientX - P.drag[0]) * 0.01; P.pitch = Math.max(-1.2, Math.min(1.4, P.pitch + (e.clientY - P.drag[1]) * 0.01)); P.drag = [e.clientX, e.clientY]; };
+  cv.onpointerup = () => (P.drag = null);
+  const steps = () => {
+    const order = PROC_STEPS.map((x) => x[0]), cur = order.indexOf(P.step);
+    $("#procSteps").innerHTML = PROC_STEPS.map(([k, t], i) => `<li class="${i < cur ? "done" : i === cur ? "run" : "todo"}">${i < cur ? "✓ " : ""}${esc(t)}${P.info[k] ? ` <small>· ${esc(P.info[k])}</small>` : ""}</li>`).join("");
+  };
+  P.setStep = (k, info) => { if (info != null) P.info[k] = info; if (k) P.step = k; steps(); };
+  P.draw = () => {
+    if (!P.alive) return;
+    const dpr = Math.min(2, devicePixelRatio || 1), w = cv.clientWidth, h = cv.clientHeight;
+    if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+    const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.fillStyle = "#05090f"; g.fillRect(0, 0, w, h);
+    if (P.auto) P.yaw += 0.006;
+    // görüş: merkez etrafında dönen sanal kamera
+    const camD = P.cams.length ? P.cams.reduce((t, k) => t + Math.hypot(k.M[12] - P.center[0], k.M[13] - P.center[1], k.M[14] - P.center[2]), 0) / P.cams.length : P.radius * 2;
+    const dist = Math.max(P.radius * 2.6, camD * 2.3), cy = Math.cos(P.yaw), sy = Math.sin(P.yaw), cp = Math.cos(P.pitch), sp = Math.sin(P.pitch), f = Math.min(w, h) * 0.9, c = P.center;
+    const prj = (x, y, z) => {
+      x -= c[0]; y -= c[1]; z -= c[2];
+      const X = cy * x - sy * z, Z0 = sy * x + cy * z, Y = cp * y - sp * Z0, Z = sp * y + cp * Z0 + dist;
+      return Z > 0.01 ? [w / 2 + (f * X) / Z, h / 2 - (f * Y) / Z, Z] : null;
+    };
+    // seyrek noktalar (konum için kullanılan)
+    if (P.sparse) { g.fillStyle = "#ffffffb0"; const q = P.sparse; for (let k = 0; k < q.length; k += 3) { const p = prj(q[k], q[k + 1], q[k + 2]); if (p) g.fillRect(p[0] - 1, p[1] - 1, 2, 2); } }
+    // kabartmalar: renkli noktalar
+    for (const r of P.relief) { const q = r.pts, cl = r.col; for (let k = 0, j = 0; k < q.length; k += 3, j += 3) { const p = prj(q[k], q[k + 1], q[k + 2]); if (!p) continue; g.fillStyle = `rgb(${cl[j]},${cl[j + 1]},${cl[j + 2]})`; g.fillRect(p[0] - 1, p[1] - 1, 2.2, 2.2); } }
+    // fotoğraflar: çekildikleri konumda, görüş yönüne dönük küçük resim (köşeleri izdüşümlü afin çizim)
+    const s = camD * 0.09, drawCam = (M, im, K, color, thumb) => {
+      const hw = (s * K.W) / (2 * K.fx), hh = (s * K.H) / (2 * K.fy), tp = (x, y, z) => prj(M[0] * x + M[4] * y + M[8] * z + M[12], M[1] * x + M[5] * y + M[9] * z + M[13], M[2] * x + M[6] * y + M[10] * z + M[14]);
+      const o = tp(0, 0, 0), tl = tp(-hw, hh, -s), tr = tp(hw, hh, -s), bl = tp(-hw, -hh, -s), br = tp(hw, -hh, -s);
+      if (!o || !tl || !tr || !bl || !br) return;
+      if (thumb && im) { g.save(); g.globalAlpha = 0.92; g.setTransform(dpr * (tr[0] - tl[0]) / im.width, dpr * (tr[1] - tl[1]) / im.width, dpr * (bl[0] - tl[0]) / im.height, dpr * (bl[1] - tl[1]) / im.height, dpr * tl[0], dpr * tl[1]); g.drawImage(im, 0, 0); g.restore(); }
+      g.strokeStyle = color; g.lineWidth = 1; g.beginPath();
+      for (const q of [tl, tr, br, bl]) { g.moveTo(o[0], o[1]); g.lineTo(q[0], q[1]); }
+      g.moveTo(tl[0], tl[1]); g.lineTo(tr[0], tr[1]); g.lineTo(br[0], br[1]); g.lineTo(bl[0], bl[1]); g.closePath(); g.stroke();
+    };
+    if (P.before && P.showBefore) P.before.forEach((M, i) => drawCam(M, null, P.cams[i].K, "#ff6b6b88", false));
+    P.cams.forEach((cam, i) => drawCam(cam.M, P.thumbs[i], cam.K, i === P.active ? "#ffd166" : P.before ? "#7ee2a8" : "#8fb3ff", true));
+    requestAnimationFrame(P.draw);
+  };
+  P.start = () => { P.alive = true; steps(); requestAnimationFrame(P.draw); };
+  P.stop = () => { P.alive = false; };
+  P.showPhoto = (i) => { const t = P.thumbs[i], c2 = $("#procPhoto"); if (!t) return; c2.width = t.width; c2.height = t.height; c2.getContext("2d").drawImage(t, 0, 0); $("#procPhotoCap").textContent = `Fotoğraf ${i + 1}`; };
+  P.showDepth = (d) => {
+    const c2 = $("#procDepth"); c2.width = d.w; c2.height = d.h; const g = c2.getContext("2d"), im = g.createImageData(d.w, d.h);
+    for (let k = 0; k < d.w * d.h; k++) { const v = d.img[k] / 255, o = k * 4; if (!d.img[k]) { im.data[o + 3] = 255; continue; } im.data[o] = 40 + 215 * v; im.data[o + 1] = 30 + 200 * v * v; im.data[o + 2] = 120 * (1 - v) + 30; im.data[o + 3] = 255; }
+    g.putImageData(im, 0, 0); $("#procDepthCap").textContent = `Kabartma ${d.i + 1}: %${Math.round(d.filled * 100)} piksel ölçüldü · açık = yakın`;
+  };
+  return P;
+}
+function thumbOf(rgba, W, H, tw = 160) {
+  const full = document.createElement("canvas"); full.width = W; full.height = H;
+  full.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer.slice(0)), W, H), 0, 0);
+  const t = document.createElement("canvas"); t.width = tw; t.height = Math.round((H * tw) / W);
+  t.getContext("2d").drawImage(full, 0, 0, t.width, t.height); return t;
+}
 async function importObject(id, base, meta, keys) {
   const P = OBJ_PRESET[settings.obj] || OBJ_PRESET.normal, t0 = performance.now();
-  if (keys.length < 12) { busy(null); alert(`Yalnızca ${keys.length} fotoğraf var; nesnenin etrafında daha yavaş ve tam bir tur dön (en az 12, önerilen 40+).`); return; }
+  busy(null);
+  if (keys.length < 12) { alert(`Yalnızca ${keys.length} fotoğraf var; nesnenin etrafında daha yavaş ve tam bir tur dön (en az 12, önerilen 40+).`); return; }
   const sel = pickKeys(keys, P.views), views = [];
+  show("#proc"); const PV = makeProcView(); AR.procView = PV; PV.start();
+  // ilk merkez tahmini: ARCore'un ekran ortası noktası (varsa) ya da kameraların ortalaması
+  const oc = meta.objectCenter || (sel.find((k) => k.objectCenter) || {}).objectCenter;
+  if (oc) PV.center = oc.slice();
   for (let i = 0; i < sel.length; i++) {
-    busy(`Fotoğraflar okunuyor: ${i + 1} / ${sel.length}`);
+    PV.setStep("read", `${i + 1} / ${sel.length}`); $("#procPct").textContent = `%${Math.round((3 * i) / sel.length)}`;
     const k = sel[i], blob = await (await fetch(base + k.file)).blob(), im = await decodePhoto(blob, P.photo), sx = im.W / k.W, sy = im.H / k.H;
-    views.push({ rgba: im.rgba.buffer, W: im.W, H: im.H, fx: k.fx * sx, fy: k.fy * sy, cx: k.cx * sx, cy: k.cy * sy, M: Array.from(k.pose), cd: k.centerDepth });
+    const v = { rgba: im.rgba.buffer, W: im.W, H: im.H, fx: k.fx * sx, fy: k.fy * sy, cx: k.cx * sx, cy: k.cy * sy, M: Array.from(k.pose), cd: k.centerDepth };
+    views.push(v);
+    PV.thumbs.push(thumbOf(im.rgba, im.W, im.H)); PV.cams.push({ M: v.M, K: { W: v.W, H: v.H, fx: v.fx, fy: v.fy } }); PV.active = i; PV.showPhoto(i);
+    if (!oc) { const n = PV.cams.length; PV.center = [0, 1, 2].map((a) => PV.cams.reduce((t, c) => t + c.M[12 + a], 0) / n); }
+    const dm = PV.cams.reduce((t, c) => t + Math.hypot(c.M[12] - PV.center[0], c.M[13] - PV.center[1], c.M[14] - PV.center[2]), 0) / PV.cams.length;
+    PV.radius = Math.max(0.1, dm * 0.6);
   }
+  PV.setStep("poses", "");
   const nHelp = Math.min(3, parallelWorkers()), ports = [], helpers = [];
   const opts = { width: P.width, planes: P.planes, featureWidth: Math.min(640, P.photo), centerDepths: views.map((v) => v.cd).filter((x) => x > 0) };
   for (let i = 0; i < nHelp; i++) {
@@ -549,26 +636,41 @@ async function importObject(id, base, meta, keys) {
     w.postMessage({ type: "helper", port: ch.port2, opts }, [ch.port2]); ports.push(ch.port1); helpers.push(w);
   }
   const worker = await makeWorker("mvs-worker.js", ["scan-core.js", "mvs.js"]);
-  const stop = () => { worker.terminate(); helpers.forEach((w) => w.terminate()); };
-  let poseInfo = null;
-  worker.onerror = (e) => { stop(); busy(null); alert("Nesne işçisi başlatılamadı: " + (e.message || e)); };
+  const stop = () => { worker.terminate(); helpers.forEach((w) => w.terminate()); PV.stop(); AR.procView = null; };
+  worker.onerror = (e) => { stop(); show("#home"); alert("Nesne işçisi başlatılamadı: " + (e.message || e)); };
   helpers.forEach((w) => (w.onerror = (e) => console.error("yardımcı işçi: " + (e.message || e))));
+  let nRel = 0;
   worker.onmessage = (e) => {
     const m = e.data;
-    if (m.type === "progress") busy(`${m.msg} · %${Math.round(m.f * 100)}`);
-    else if (m.type === "poses") poseInfo = m.stats;
-    else if (m.type === "error") { stop(); busy(null); alert("Model çıkarılamadı: " + m.error.split("\n")[0]); }
+    if (m.type === "progress") {
+      $("#procPct").textContent = `%${Math.round(m.f * 100)}`; $("#procTag").textContent = m.msg;
+      if (/birleştiriliyor/.test(m.msg)) PV.setStep("merge"); else if (/Model çıkarılıyor|renk/.test(m.msg)) PV.setStep("mesh");
+    } else if (m.type === "stage") {
+      const d = m.d;
+      if (m.name === "poses") {
+        PV.before = d.before; PV.showBefore = !!d.before; PV.sparse = new Float32Array(d.points); PV.center = d.center; PV.radius = d.radius;
+        d.poses.forEach((M, i) => (PV.cams[i].M = M));
+        PV.setStep("relief", `0 / ${views.length}`);
+        PV.info.poses = d.reverted ? `${d.tracks} nokta; düzeltme güvenilmez çıktı, ARCore konumları kullanılıyor` : d.tracks ? `${d.tracks.toLocaleString("tr-TR")} nokta · hata ${d.rmsBefore.toFixed(2)} → ${d.rmsAfter.toFixed(2)} piksel (kırmızı: ARCore'un verdiği, yeşil: düzeltilmiş konum)` : "ARCore konumları";
+      } else if (m.name === "relief") {
+        PV.relief.push(d); nRel++; PV.active = d.i; PV.showPhoto(d.i); PV.showDepth(d);
+        PV.setStep("relief", `${nRel} / ${views.length}`);
+      } else if (m.name === "consistent") {
+        PV.setStep("merge", `ölçümlerin %${Math.round((100 * d.kept) / Math.max(1, d.total))}'i en az iki başka fotoğrafla tutarlı`);
+      }
+    }
+    else if (m.type === "error") { stop(); show("#home"); alert("Model çıkarılamadı: " + m.error.split("\n")[0]); }
     else if (m.type === "done") {
-      stop(); busy(null);
-      if (!m.mesh.vcount) { alert("Fotoğraflardan yüzey çıkarılamadı. Nesneyi ekranın ortasında tutarak, desenli bir zeminde ve yavaşça tekrar dene."); return; }
+      stop();
+      if (!m.mesh.vcount) { show("#home"); alert("Fotoğraflardan yüzey çıkarılamadı. Nesneyi ekranın ortasında tutarak, desenli bir zeminde ve yavaşça tekrar dene."); return; }
       const ms = performance.now() - t0;
       openResult(m.mesh, null, { title: id, source: "object", ms, object: { stats: m.stats, bounds: m.bounds, voxel: m.voxel, photos: sel.length, total: keys.length, preset: settings.obj, threads: nHelp + 1, ms }, native: { id, meta } });
       current.meta.camPath = m.poses.map((M) => [M[12], M[13], M[14]]); updateExportButtons();
       log(`Nesne modeli ${(ms / 1000).toFixed(0)} sn: ${sel.length} foto, ${m.stats.kept.toLocaleString("tr-TR")} tutarlı derinlik pikseli, ${m.mesh.tcount.toLocaleString("tr-TR")} üçgen, ${nHelp + 1} iş parçacığı.`);
     }
   };
-  busy("Fotoğraf konumları hesaplanıyor…");
-  worker.postMessage({ type: "start", views, opts, ports }, views.map((v) => v.rgba).concat(ports));
+  $("#procTag").textContent = "Fotoğraf konumları hesaplanıyor…";
+  worker.postMessage({ type: "start", views: views.map((v) => Object.assign({}, v, { cd: undefined })), opts, ports }, views.map((v) => v.rgba).concat(ports));
 }
 window.onNativeScan = (id) => { show("#home"); importNative(id); loadScanList(); };
 window.onNativeScanError = (msg) => alert(msg);
@@ -990,9 +1092,11 @@ function renderObjectDims(o) {
   $("#wallTable").innerHTML = "";
   const notes = [
     `${o.photos} fotoğraf kullanıldı (${o.total} çekildi). Derinlik pikselinin %${Math.round((100 * st.kept) / Math.max(1, st.total))}'i en az iki başka fotoğrafla tutarlı çıktı ve modele girdi.`,
+    ps && ps.reverted ? `Fotoğraf konumu düzeltmesi güvenilmez çıktı (${ps.tracks} eşleşen nokta, hata ${ps.rmsBefore.toFixed(2)} → ${ps.rmsAfter.toFixed(2)} piksel); ARCore konumları kullanıldı.` :
     ps ? `Fotoğraf konumları ${ps.tracks.toLocaleString("tr-TR")} eşleşen noktayla düzeltildi: yansıtma hatası ${ps.rmsBefore.toFixed(2)} → ${ps.rmsAfter.toFixed(2)} piksel, ortanca düzeltme ${ps.medianMoveMm.toFixed(1)} mm. Noktalar modele girmez; yalnızca konum için kullanılır.` : "Fotoğraf konumları ARCore'dan olduğu gibi alındı.",
     `Süre ${(o.ms / 1000).toFixed(0)} sn (${o.threads} iş parçacığı; konum ${(st.msPose / 1000).toFixed(0)} sn, derinlik haritaları ${(st.msDepth / 1000).toFixed(0)} sn).`,
     "Ölçek ARCore'dan gelir (metre); küçük nesnelerde boyut hatası birkaç mm olabilir.",
+    `Nesne küresi: yarıçap ${(o.bounds.radius * 100).toFixed(0)} cm, kamera uzaklığı ${(o.bounds.camDist * 100).toFixed(0)} cm.`,
   ];
   if (ps && ps.tracks < 150) notes.push("⚠ Az eşleşen nokta bulundu: nesne ya da zemin çok düz/desensiz olabilir. Desenli bir zemin (gazete, halı) üstünde tekrar dene.");
   if (st.total && st.kept / st.total < 0.25) notes.push("⚠ Fotoğrafların çoğu birbiriyle tutarsız: hareket bulanıklığı, parlak yüzey ya da konum hatası olabilir. Daha yavaş dön.");
@@ -1304,6 +1408,24 @@ function openPLY(buf, meta) {
 }
 $("#plyFile").onchange = async (e) => { const f = e.target.files[0]; if (f) openPLY(await f.arrayBuffer(), { title: f.name, source: "file" }); e.target.value = ""; };
 
+// Ham taramayı ZIP olarak dışa aktar (nesne taramasında derinlik kaydı büyük olduğundan yalnızca fotoğraflar + konumlar)
+async function exportScanZip(sc) {
+  const base = "/scans/" + encodeURIComponent(sc.id) + "/", files = [];
+  try {
+    busy("ZIP hazırlanıyor…");
+    const meta = await (await fetch(base + "meta.json")).text(), keys = await (await fetch(base + "keys.json")).text();
+    files.push({ name: sc.id + "/meta.json", data: meta }, { name: sc.id + "/keys.json", data: keys });
+    const K = JSON.parse(keys);
+    for (let i = 0; i < K.length; i++) {
+      if (i % 10 === 0) busy(`ZIP hazırlanıyor: fotoğraf ${i + 1} / ${K.length}`);
+      files.push({ name: sc.id + "/" + K[i].file, data: new Uint8Array(await (await fetch(base + K[i].file)).arrayBuffer()) });
+    }
+    if (JSON.parse(meta).mode !== "object") { busy("ZIP hazırlanıyor: derinlik kaydı"); files.push({ name: sc.id + "/frames.bin", data: new Uint8Array(await (await fetch(base + "frames.bin")).arrayBuffer()) }); }
+    busy("ZIP kaydediliyor…");
+    download(sc.id + ".zip", C.zipStore(files), "application/zip");
+    if (NATIVE) alert("ZIP, telefonun İndirilenler/RoomScan3D klasörüne kaydedildi.");
+  } catch (e) { alert("ZIP oluşturulamadı: " + e.message); } finally { busy(null); }
+}
 async function loadScanList() {
   const ul = $("#scanList");
   if (NATIVE) {
@@ -1315,9 +1437,11 @@ async function loadScanList() {
       const kind = s.mode === "object" ? "Nesne · " : s.mode === "room" ? "Sanal oda · " : "";
       li.innerHTML = `<span>${esc(kind + s.id.replace(/^(tarama|nesne|oda)_/, ""))}<br><span class="small">${s.frames} kare · ${s.keys} foto · ${(s.size / 1048576).toFixed(0)} MB</span></span>`;
       const b = document.createElement("button"); b.className = "btn"; b.textContent = "Aç"; b.onclick = () => importNative(s.id);
+      const z = document.createElement("button"); z.className = "btn"; z.textContent = "ZIP"; z.title = "Ham taramayı (fotoğraflar, konumlar, ayarlar) İndirilenler'e ZIP olarak kaydet: incelemek için gönderilebilir";
+      z.onclick = () => exportScanZip(s);
       const d = document.createElement("button"); d.className = "btn"; d.textContent = "Sil";
       d.onclick = () => { if (confirm("Bu tarama silinsin mi?")) { NATIVE.deleteScan(s.id); loadScanList(); } };
-      li.appendChild(b); li.appendChild(d); ul.appendChild(li);
+      li.appendChild(b); li.appendChild(z); li.appendChild(d); ul.appendChild(li);
     }
     return;
   }

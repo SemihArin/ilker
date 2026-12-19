@@ -13,6 +13,20 @@ derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek m
 (SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
 3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
 
+## Nesne modu düzeltmesi ve işlem ekranı (v10.6)
+
+- **İlk gerçek nesne taraması başarısızdı:** model 5,9 × 3,9 cm'lik birkaç parçaydı. Muhtemel sebep: nesne küresinin
+  yarıçapı ekran ortasındaki ARCore derinliğinden tahmin ediliyordu; bu, eksenlerin kesiştiği nokta nesnenin ön
+  yüzüne yakın olunca küreyi birkaç cm'ye küçültüp nesneyi kesiyordu. Testte bu durum yeniden üretildi.
+- Artık küre cömert başlıyor (kamera uzaklığının 0,6 katı) ve fotoğraf konumları bulunduktan sonra eşleşen
+  noktalardan daraltılıyor. Her fotoğrafın derinlik arama aralığı, o fotoğrafta görünen eşleşen noktaların
+  derinliğinden alınıyor (COLMAP'in yöntemi). Ayrıntı (voksel) kamera uzaklığından hesaplanıyor.
+- Konum düzeltmesi az eşleşmeyle ya da hatayı büyüterek biterse ARCore konumlarına dönülüyor ve sonuçta yazılıyor.
+- **İşlem ekranı:** fotoğraflar çekildikleri konumda küçük resim olarak görünür (kırmızı: ARCore'un verdiği konum,
+  yeşil: düzeltilmiş), eşleşen noktalar beyaz, her fotoğrafın kabartması (derinlik haritası) renkli noktalar olarak
+  birikir; altta o anki fotoğraf ve kabartması, adım listesi.
+- **Kayıtlı taramayı ZIP olarak dışa aktarma** (listede "ZIP"): fotoğraflar, konumlar ve ayarlar İndirilenler'e.
+
 ## Nesne modu: fotoğraflardan ayrıntılı 3D model (v10.5)
 
 Ana ekrandaki **Nesne modelle** düğmesi. Nesneyi (desenli bir zemine) koy, ekranın ortasına al ve 30–60 cm

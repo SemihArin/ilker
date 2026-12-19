@@ -21,7 +21,12 @@ function serveHelper(port, opts) {
 }
 
 async function runMain(m) {
-  const opts = Object.assign({}, m.opts, { progress: (msg, f) => post({ type: "progress", msg, f }) });
+  // aşama verisi (görselleştirme): konumlar + eşleşen noktalar, her derinlik haritasının kabartması, tutarlılık
+  const onStage = (name, d) => {
+    if (name === "relief") post({ type: "stage", name, d }, [d.pts.buffer, d.col.buffer, d.img.buffer]);
+    else post({ type: "stage", name, d });
+  };
+  const opts = Object.assign({}, m.opts, { progress: (msg, f) => post({ type: "progress", msg, f }), onStage });
   const views = m.views.map((v) => Object.assign({}, v, { rgba: new Uint8Array(v.rgba), M: new Float32Array(v.M) }));
   const st = MVS.stages(views, opts);
   const poseStats = st.poses();
@@ -45,6 +50,7 @@ async function runMain(m) {
           if (r.error) { reject(new Error(r.error)); return; }
           const ref = st.V[r.i];
           maps[r.i] = { depth: r.depth, conf: r.conf, w: ref.w, h: ref.h, fx: ref.fx, fy: ref.fy, cx: ref.cx, cy: ref.cy, M: ref.M, Minv: ref.Minv };
+          onStage("relief", MVS.reliefOf(maps[r.i], ref, r.i));
           done++; tick(); if (done === jobs.length) resolve(); else give(p);
         };
         give(p);
@@ -52,7 +58,7 @@ async function runMain(m) {
       // ana işçi de iş alır (yardımcılar beklerken boş durmasın)
       const self_ = () => {
         if (next >= jobs.length) return;
-        const j = jobs[next++]; maps[j.i] = MVS.depthMapJob(st.V, j, opts); done++; tick();
+        const j = jobs[next++]; maps[j.i] = MVS.depthMapJob(st.V, j, opts); onStage("relief", MVS.reliefOf(maps[j.i], st.V[j.i], j.i)); done++; tick();
         if (done === jobs.length) resolve(); else setTimeout(self_, 0);
       };
       setTimeout(self_, 0);

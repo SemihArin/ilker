@@ -37,12 +37,16 @@
     const dists = views.map((v) => norm(sub(camPos(v.M), c))).sort((x, y) => x - y);
     const dm = dists[dists.length >> 1];
     // ipucu: ARCore'un merkez derinliği (nesnenin ön yüzü) → yarıçap ≈ kamera uzaklığı − ön yüz mesafesi
+    // Yarıçap cömert başlar (nesne kesilmesin); fotoğraf konumları bulunduktan sonra eşleşen noktalardan daraltılır.
+    // (v10.5: merkez derinliğinden tahmin, gerçek taramada küreyi birkaç cm'ye küçültüp nesneyi kesiyordu.)
     let radius = opts.radius || 0;
-    if (!radius && opts.centerDepths && opts.centerDepths.length) {
-      const cd = opts.centerDepths.filter((x) => x > 0.05 && isFinite(x)).sort((x, y) => x - y);
-      if (cd.length) radius = Math.max(0.05, (dm - cd[cd.length >> 1]) * 1.6);
+    if (!radius) {
+      radius = dm * 0.6;
+      if (opts.centerDepths && opts.centerDepths.length) {
+        const cd = opts.centerDepths.filter((x) => x > 0.05 && isFinite(x)).sort((x, y) => x - y);
+        if (cd.length) radius = Math.max(radius, (dm - cd[cd.length >> 1]) * 1.6);
+      }
     }
-    if (!radius) radius = dm * 0.45;
     radius = Math.min(radius, dm * 0.85);
     return { center: c, radius, camDist: dm };
   }
@@ -633,24 +637,54 @@
           // iki tur: önce gevşek eşikler (ARCore hatası büyükse de eşleşsin), sonra düzelmiş konumlarla sıkı
           if (opts.loosePass !== false) bundleAdjust(Vf, B, Object.assign({}, opts, { epiTol: (10 * fw) / 640, gatePx: 5 }));
           prog("Fotoğraf konumları: ince ayar", 0.06);
-          const ba = bundleAdjust(Vf, B, opts);
+          let ba = bundleAdjust(Vf, B, opts);
+          // güvenlik: eşleşme çok azsa ya da düzeltme yansıtma hatasını büyüttüyse ARCore konumlarına dön
+          if (ba.tracks < (opts.minTracks ?? 40) || !(ba.rmsAfter <= ba.rmsBefore * 1.05)) {
+            Vf.forEach((v, i) => setPose(v, before[i])); ba = Object.assign(ba, { reverted: true });
+          }
+          // nesne küresi: eşleşen noktaların çoğunu kapsayacak kadar (masa vb. dahil), ama kameralara değmeyecek kadar
+          if (!opts.radius && ba.points.length >= 30) {
+            const ds = ba.points.map((X) => norm(sub(X, B.center))).sort((a, b) => a - b);
+            const r = Math.min(B.camDist * 0.85, Math.max(0.04, ds[Math.floor(ds.length * 0.8)] * 1.1));
+            B.radius0 = B.radius; B.radius = r;
+          }
+          // her fotoğrafın derinlik arama aralığı: o fotoğrafta görünen eşleşen noktaların derinliğinden (COLMAP gibi)
+          if (ba.points.length >= 30) {
+            B.ranges = V.map((v) => {
+              const zs = [], Mi = C.invertRigid(Vf[V.indexOf(v)].M), vf = Vf[V.indexOf(v)];
+              for (const X of ba.points) { const p = project(Mi, vf, X); if (p && p[0] >= 0 && p[1] >= 0 && p[0] < vf.w && p[1] < vf.h) zs.push(-p[4]); }
+              if (zs.length < 20) return null;
+              zs.sort((a, b) => a - b);
+              return [zs[Math.floor(zs.length * 0.02)] * 0.9, zs[Math.floor(zs.length * 0.98)] * 1.1];
+            });
+          }
+          if (opts.onStage) {
+            const step = Math.max(1, Math.floor(ba.points.length / 4000)), P = [];
+            for (let i = 0; i < ba.points.length; i += step) P.push(ba.points[i][0], ba.points[i][1], ba.points[i][2]);
+            opts.onStage("poses", { poses: Vf.map((v) => Array.from(v.M)), before: before.map((M) => Array.from(M)), points: P, center: B.center, radius: B.radius, tracks: ba.tracks, rmsBefore: ba.rmsBefore, rmsAfter: ba.rmsAfter, reverted: !!ba.reverted });
+          }
           const moves = Vf.map((v, i) => 1000 * Math.hypot(v.M[12] - before[i][12], v.M[13] - before[i][13], v.M[14] - before[i][14])).sort((a, b) => a - b);
           Vf.forEach((v, i) => setPose(V[i], v.M));
           delete ba.reproj;
           poseStats = Object.assign({ medianMoveMm: moves[moves.length >> 1], maxMoveMm: moves[moves.length - 1] }, ba, { points: ba.points.length });
           opts.onPoses && opts.onPoses(V.map((v) => v.M));
         }
+        else if (opts.onStage) opts.onStage("poses", { poses: V.map((v) => Array.from(v.M)), before: null, points: [], center: B.center, radius: B.radius, tracks: 0 });
         tPose = Date.now() - t0;
         return poseStats;
       },
       mapJobs() {
         nbr = pickNeighbors(V, B.center, opts.neighbors ?? 4);
-        return V.map((ref, i) => { const dc = norm(sub(camPos(ref.M), B.center)); return { i, nbr: nbr[i], near: Math.max(0.05, dc - B.radius), far: dc + B.radius }; });
+        return V.map((ref, i) => {
+          const dc = norm(sub(camPos(ref.M), B.center)); let near = Math.max(0.05, dc - B.radius), far = dc + B.radius;
+          const r = B.ranges && B.ranges[i]; if (r && r[1] > r[0]) { near = Math.max(near, r[0]); far = Math.min(far, r[1]); if (far - near < 0.02) { near = Math.max(0.05, near - 0.01); far += 0.01; } }
+          return { i, nbr: nbr[i], near, far };
+        });
       },
       // 2) Ayrıntılı derinlik haritaları ("kabartma"), iyileştirilmiş konumlarla
       depthMaps() {
         const jobs = st.mapJobs(), from = opts.refinePoses !== false ? 0.15 : 0.02;
-        return jobs.map((j, k) => { prog(`Derinlik haritası ${k + 1}/${jobs.length}`, from + ((0.82 - from) * (k + 0.5)) / jobs.length); return depthMapJob(V, j, opts); });
+        return jobs.map((j, k) => { prog(`Derinlik haritası ${k + 1}/${jobs.length}`, from + ((0.82 - from) * (k + 0.5)) / jobs.length); const m = depthMapJob(V, j, opts); if (opts.onStage) opts.onStage("relief", reliefOf(m, V[j.i], j.i)); return m; });
       },
       // 3–5) birbirine benzeyenler birleşir → mesh → fotoğraflardan renk
       finish(maps) {
@@ -659,7 +693,9 @@
         prog("Tutarlı derinlikler birleştiriliyor", 0.82);
         const consNbr = pickNeighbors(V, B.center, opts.consistNeighbors ?? 6, 3, 45, 15);
         const good = filterConsistent(maps, consNbr, opts);
-        const voxel = opts.voxel || Math.max(0.0008, B.radius / 140);
+        if (opts.onStage) opts.onStage("consistent", { kept: good.reduce((a, m) => a + m.kept, 0), total: good.reduce((a, m) => a + m.total, 0) });
+        // ayrıntı: derinlik haritası pikselinin nesne üstündeki büyüklüğü kadar (kamera uzaklığına bağlı, küreye değil)
+        const voxel = opts.voxel || Math.max(0.0008, Math.min(B.radius / 60, (B.camDist * 0.7) / V[0].fx));
         const { vol, points } = fuseMaps(good, V, B, voxel, (i, k) => maps[i].conf[k]);
         prog("Model çıkarılıyor", 0.9);
         const mesh = vol.extractMesh({ minWeight: opts.minWeight ?? 1.5, minComponent: opts.minComponent ?? 200 });
@@ -670,6 +706,22 @@
       },
     };
     return st;
+  }
+  /** Görselleştirme: bir derinlik haritasının ("kabartma") seyrek renkli 3D noktaları ve küçük derinlik resmi. */
+  function reliefOf(m, v, i, maxPts = 2500) {
+    const { w, h, depth, M } = m, n = w * h;
+    let cnt = 0, lo = Infinity, hi = 0; for (let k = 0; k < n; k++) if (depth[k] > 0) { cnt++; if (depth[k] < lo) lo = depth[k]; if (depth[k] > hi) hi = depth[k]; }
+    const step = Math.max(1, Math.round(Math.sqrt(cnt / maxPts))), pts = [], col = [];
+    for (let r = 0; r < h; r += step) for (let c = 0; c < w; c += step) {
+      const d = depth[r * w + c]; if (!(d > 0)) continue;
+      const xc = ((c + 0.5 - m.cx) / m.fx) * d, yc = (-(r + 0.5 - m.cy) / m.fy) * d, zc = -d;
+      pts.push(M[0] * xc + M[4] * yc + M[8] * zc + M[12], M[1] * xc + M[5] * yc + M[9] * zc + M[13], M[2] * xc + M[6] * yc + M[10] * zc + M[14]);
+      const o = (r * w + c) * 4; col.push(v.col[o], v.col[o + 1], v.col[o + 2]);
+    }
+    // derinlik resmi: yakın = açık, boş = siyah (w×h, gri)
+    const img = new Uint8Array(n), sp = Math.max(1e-6, hi - lo);
+    for (let k = 0; k < n; k++) img[k] = depth[k] > 0 ? 40 + Math.round((215 * (hi - depth[k])) / sp) : 0;
+    return { i, pts: new Float32Array(pts), col: new Uint8Array(col), img, w, h, filled: cnt / n };
   }
   function depthMapJob(V, job, opts = {}) {
     const ref = V[job.i];
@@ -732,5 +784,5 @@
     return L.join("\n") + "\n";
   }
 
-  return { stages, depthMapJob, setPose, objectBounds, makeView, pickNeighbors, depthMap, filterConsistent, reconstruct, refinePose, bundleAdjust, harris, lkRefine, lkAffine, predictAffine, colorize, toOBJ, boxSum };
+  return { stages, depthMapJob, reliefOf, setPose, objectBounds, makeView, pickNeighbors, depthMap, filterConsistent, reconstruct, refinePose, bundleAdjust, harris, lkRefine, lkAffine, predictAffine, colorize, toOBJ, boxSum };
 });
