@@ -36,6 +36,7 @@ import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Camera
 import com.google.ar.core.Config
 import com.google.ar.core.Frame
+import com.google.ar.core.Plane
 import com.google.ar.core.ImageMetadata
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingFailureReason
@@ -84,6 +85,12 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private val bg = BackgroundRenderer()
     private val cloud = PointCloudRenderer()
     private val io = Executors.newSingleThreadExecutor()
+    // nesne modu: kimlikli nokta takibi her karede ayrı iş parçacığında (meşgulse ara kare atlanır, anahtar kare atlanmaz)
+    private val trackExec = Executors.newSingleThreadExecutor()
+    private val tracker = FeatureTracker()
+    private val trackBusy = java.util.concurrent.atomic.AtomicInteger(0)
+    private val keyObs = java.util.concurrent.ConcurrentHashMap<Int, JSONObject>()
+    @Volatile private var trackCount = 0
 
     private lateinit var dir: File
     private var out: BufferedOutputStream? = null
@@ -202,7 +209,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                 cfg.focusMode = Config.FocusMode.AUTO
                 cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                 cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED
-                cfg.planeFindingMode = Config.PlaneFindingMode.DISABLED
+                // nesne modunda masa/zemin yüzeyini ARCore'un kendisi de bulsun (nesneyi masadan ayırmak için)
+                cfg.planeFindingMode = if (objectMode) Config.PlaneFindingMode.HORIZONTAL else Config.PlaneFindingMode.DISABLED
                 s.configure(cfg)
                 session = s
             } catch (e: UnavailableException) { fail("ARCore kullanılamıyor: ${e.javaClass.simpleName}"); return }
@@ -283,7 +291,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         else if (objectMode) {
             val c = orbit.center
             if (c == null) sb.append("\nNesneyi ekranın ortasına al (0,2–2,5 m)")
-            else sb.append("\nNesne çevresi: %${(orbit.total() * 100).roundToInt()} · alt %${(orbit.ringFraction(0) * 100).roundToInt()} · orta %${(orbit.ringFraction(1) * 100).roundToInt()} · üst %${(orbit.ringFraction(2) * 100).roundToInt()} · uzaklık ${fmtM(orbit.distance(lastRecPose ?: FloatArray(16)))}")
+            else sb.append("\nİzlenen nokta: $trackCount (kimlikli, toplam ${tracker.born}) · Nesne çevresi: %${(orbit.total() * 100).roundToInt()} · alt %${(orbit.ringFraction(0) * 100).roundToInt()} · orta %${(orbit.ringFraction(1) * 100).roundToInt()} · üst %${(orbit.ringFraction(2) * 100).roundToInt()} · uzaklık ${fmtM(orbit.distance(lastRecPose ?: FloatArray(16)))}")
         }
         else sb.append("\n${cloud.size} doğrulanmış nokta (${cloud.map.count - cloud.size} aday, ${cloud.map.removed} boşlukta kalan silindi)")
         if (scanning && frames == 0) {
@@ -306,11 +314,60 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private fun fmtM(v: Float) = if (v.isNaN()) "—" else "%.2f m".format(v)
 
     // ---------------- Kayıt ----------------
+    // ---- Nesne modu: kimlikli nokta takibi (her kamera karesi; FIFO tek iş parçacığı) ----
+    private var lastGray: Triple<FloatArray, Int, Int>? = null
+    private var lastGrayT = -1.0
+    private var lastGrayF = 1
+    private var trackedT = -1.0
+    /** Nesnenin altındaki yukarı bakan yatay yüzey (ARCore düzlemi): masanın yüksekliği. */
+    @Volatile private var supportY = Float.NaN
+    @Volatile private var supportArea = 0f
+    private fun findSupport() {
+        val c = orbit.center ?: return
+        val s = session ?: return
+        var bestY = Float.NaN; var bestA = 0f
+        for (p in s.getAllTrackables(Plane::class.java)) {
+            if (p.trackingState != TrackingState.TRACKING || p.type != Plane.Type.HORIZONTAL_UPWARD_FACING || p.subsumedBy != null) continue
+            val y = p.centerPose.ty(); if (y > c[1] + 0.01f || y < c[1] - 0.6f) continue
+            val probe = com.google.ar.core.Pose.makeTranslation(c[0], y, c[2])
+            val a = p.extentX * p.extentZ
+            if (!p.isPoseInPolygon(probe) && a < 0.25f) continue
+            if (a > bestA) { bestA = a; bestY = y }
+        }
+        if (!bestY.isNaN()) { supportY = bestY; supportArea = bestA }
+    }
+
+    private fun trackFrame(frame: Frame, t: Double) {
+        try {
+            frame.acquireCameraImage().use { img ->
+                val yP = img.planes[0]; val f = max(1, img.width / 640)
+                lastGray = FeatureTracker.grayFromY(yP.buffer, yP.rowStride, yP.pixelStride, img.width, img.height, f); lastGrayT = t; lastGrayF = f
+            }
+        } catch (_: Exception) { return }
+        if (trackBusy.get() < 2) submitTrack(t)
+    }
+    private fun submitTrack(t: Double) {
+        val g = lastGray ?: return; if (lastGrayT != t) return
+        trackBusy.incrementAndGet(); trackedT = t
+        trackExec.execute { try { trackCount = tracker.track(g.first, g.second, g.third) } catch (_: Exception) {} finally { trackBusy.decrementAndGet() } }
+    }
+    private fun saveKeyObs(keyIdx: Int, t: Double) {
+        if (trackedT != t) submitTrack(t) // meşgul olduğu için atlanmışsa anahtar kare yine izlenir
+        if (trackedT != t) return
+        val f = lastGrayF
+        trackExec.execute { // FIFO: bu karenin takibinden hemen sonra çalışır
+            val ids = JSONArray(); val us = JSONArray(); val vs = JSONArray()
+            for (k in tracker.ids.indices) { ids.put(tracker.ids[k]); us.put(Math.round(tracker.xs[k] * f * 100) / 100.0); vs.put(Math.round(tracker.ys[k] * f * 100) / 100.0) }
+            keyObs[keyIdx] = JSONObject().apply { put("id", ids); put("u", us); put("v", vs) }
+        }
+    }
+
     private fun process(frame: Frame, cam: Camera) {
         val t = frame.timestamp / 1e9
         val pose = FloatArray(16); cam.pose.toMatrix(pose, 0)
         prevPose?.let { omega = motion(it, pose, t - prevT).first }
         prevPose = pose; prevT = t
+        if (objectMode && scanning) { trackFrame(frame, t); if (frames % 30 == 0) findSupport() }
 
         // Odak meta verisi (her karede)
         var lensState = -1; var afState = -1
@@ -453,6 +510,8 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                         File(dir, name).writeBytes(bo.toByteArray()); bytes += bo.size()
                     }
                 }
+                // nesne modu: bu anahtar karede izlenen noktalar (kimlik, konum) kaydedilir
+                if (objectMode && keyJob != null) saveKeyObs(keys.length() - 1, t)
             }
         } catch (_: NotYetAvailableException) { diag[D_NOCOLOR]++ } catch (_: Exception) { diag[D_NOCOLOR]++ }
         // Kamera görüntüsü alınamazsa renk tamamen 0 kalır: web tarafı bunu "renk yok" sayar (siyah karelerle boyamaz)
@@ -499,6 +558,12 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                     if (!focus.a.isNaN()) { put("a", focus.a.toDouble()); put("b", focus.b.toDouble()); put("medRelErr", focus.medRelErr.toDouble()) }
                 })
                 put("created", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()))
+            }
+            if (objectMode) {
+                trackExec.shutdown(); try { trackExec.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
+                for (k in 0 until keys.length()) keyObs[k]?.let { keys.getJSONObject(k).put("obs", it) }
+                if (!supportY.isNaN()) meta.put("supportPlane", JSONObject().apply { put("y", supportY.toDouble()); put("area", supportArea.toDouble()); put("source", "arcore") })
+                meta.put("tracker", JSONObject().apply { put("frames", tracker.frames); put("points", tracker.born); put("scale", "full-res pixels, center i+0.5") })
             }
             File(dir, "keys.json").writeText(keys.toString())
             File(dir, "meta.json").writeText(meta.toString(1))

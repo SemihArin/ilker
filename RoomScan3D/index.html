@@ -595,7 +595,20 @@ function makeProcView() {
   };
   P.start = () => { P.alive = true; steps(); requestAnimationFrame(P.draw); };
   P.stop = () => { P.alive = false; };
-  P.showPhoto = (i) => { const t = P.thumbs[i], c2 = $("#procPhoto"); if (!t) return; c2.width = t.width; c2.height = t.height; c2.getContext("2d").drawImage(t, 0, 0); $("#procPhotoCap").textContent = `Fotoğraf ${i + 1}`; };
+  // fotoğraf + o fotoğrafta görülen noktalar (renk = kimlik; aynı nokta her fotoğrafta aynı renkte)
+  P.showPhoto = (i) => {
+    const t = P.thumbs[i], c2 = $("#procPhoto"); if (!t) return;
+    const sc = 2; c2.width = t.width * sc; c2.height = t.height * sc; const g = c2.getContext("2d"); g.drawImage(t, 0, 0, c2.width, c2.height);
+    const q = P.idv && P.idv[i]; let cap = `Fotoğraf ${i + 1}`;
+    if (q && q.length) {
+      for (let k = q.length - 6; k >= 0; k -= 6) { const hue = (Math.abs(q[k + 2]) * 137.508) % 360; g.fillStyle = `hsl(${hue},95%,60%)`; g.strokeStyle = "#000"; g.lineWidth = 1; g.beginPath(); g.arc(q[k] * c2.width, q[k + 1] * c2.height, q[k + 5] ? 2.6 : 2, 0, 7); g.fill(); g.stroke(); }
+      // en çok fotoğrafta görülen nokta: kimliği, kaç fotoğrafta görüldüğü, bu kameraya uzaklığı
+      const id = q[2], nm = q[3], mm = q[4];
+      g.strokeStyle = "#fff"; g.lineWidth = 2; g.beginPath(); g.arc(q[0] * c2.width, q[1] * c2.height, 7, 0, 7); g.stroke();
+      cap = `Fotoğraf ${i + 1} · ${q.length / 6} nokta · beyaz halka: nokta ${id > 0 ? "#" + id : "(eşleşme)"} ${nm} fotoğrafta görüldü → bu kameradan ${(mm / 10).toFixed(1)} cm uzakta`;
+    }
+    $("#procPhotoCap").textContent = cap;
+  };
   P.showDepth = (d) => {
     const c2 = $("#procDepth"); c2.width = d.w; c2.height = d.h; const g = c2.getContext("2d"), im = g.createImageData(d.w, d.h);
     for (let k = 0; k < d.w * d.h; k++) { const v = d.img[k] / 255, o = k * 4; if (!d.img[k]) { im.data[o + 3] = 255; continue; } im.data[o] = 40 + 215 * v; im.data[o + 1] = 30 + 200 * v * v; im.data[o + 2] = 120 * (1 - v) + 30; im.data[o + 3] = 255; }
@@ -618,11 +631,13 @@ async function importObject(id, base, meta, keys) {
   // ilk merkez tahmini: ARCore'un ekran ortası noktası (varsa) ya da kameraların ortalaması
   const oc = meta.objectCenter || (sel.find((k) => k.objectCenter) || {}).objectCenter;
   if (oc) PV.center = oc.slice();
+  const idMap = new Map(); // telefonun kimlikli noktaları: kimlik → hangi fotoğrafta, hangi pikselde
   for (let i = 0; i < sel.length; i++) {
     PV.setStep("read", `${i + 1} / ${sel.length}`); $("#procPct").textContent = `%${Math.round((3 * i) / sel.length)}`;
     const k = sel[i], blob = await (await fetch(base + k.file)).blob(), im = await decodePhoto(blob, P.photo), sx = im.W / k.W, sy = im.H / k.H;
     const v = { rgba: im.rgba.buffer, W: im.W, H: im.H, fx: k.fx * sx, fy: k.fy * sy, cx: k.cx * sx, cy: k.cy * sy, M: Array.from(k.pose), cd: k.centerDepth };
     views.push(v);
+    if (k.obs && k.obs.id) for (let j = 0; j < k.obs.id.length; j++) { const q = k.obs.id[j]; let t = idMap.get(q); if (!t) idMap.set(q, (t = [])); t.push({ i, u: k.obs.u[j] * sx, v: k.obs.v[j] * sy }); }
     PV.thumbs.push(thumbOf(im.rgba, im.W, im.H)); PV.cams.push({ M: v.M, K: { W: v.W, H: v.H, fx: v.fx, fy: v.fy } }); PV.active = i; PV.showPhoto(i);
     if (!oc) { const n = PV.cams.length; PV.center = [0, 1, 2].map((a) => PV.cams.reduce((t, c) => t + c.M[12 + a], 0) / n); }
     const dm = PV.cams.reduce((t, c) => t + Math.hypot(c.M[12] - PV.center[0], c.M[13] - PV.center[1], c.M[14] - PV.center[2]), 0) / PV.cams.length;
@@ -630,10 +645,12 @@ async function importObject(id, base, meta, keys) {
   }
   PV.setStep("poses", "");
   const nHelp = Math.min(3, parallelWorkers()), ports = [], helpers = [];
-  const opts = { width: P.width, planes: P.planes, featureWidth: Math.min(640, P.photo), centerDepths: views.map((v) => v.cd).filter((x) => x > 0) };
+  const idTracks = [...idMap].filter(([, o]) => o.length >= 2).map(([id, obs]) => ({ id, obs }));
+  PV.info.read = idTracks.length ? `${idTracks.length.toLocaleString("tr-TR")} kimlikli nokta en az 2 fotoğrafta izlendi` : "";
+  const opts = { width: P.width, planes: P.planes, featureWidth: Math.min(640, P.photo), centerDepths: views.map((v) => v.cd).filter((x) => x > 0), idTracks: idTracks.length ? idTracks : undefined, supportY: meta.supportPlane ? meta.supportPlane.y : undefined };
   for (let i = 0; i < nHelp; i++) {
     const ch = new MessageChannel(), w = await makeWorker("mvs-worker.js", ["scan-core.js", "mvs.js"]);
-    w.postMessage({ type: "helper", port: ch.port2, opts }, [ch.port2]); ports.push(ch.port1); helpers.push(w);
+    w.postMessage({ type: "helper", port: ch.port2, opts: Object.assign({}, opts, { idTracks: undefined }) }, [ch.port2]); ports.push(ch.port1); helpers.push(w);
   }
   const worker = await makeWorker("mvs-worker.js", ["scan-core.js", "mvs.js"]);
   const stop = () => { worker.terminate(); helpers.forEach((w) => w.terminate()); PV.stop(); AR.procView = null; };
@@ -649,9 +666,9 @@ async function importObject(id, base, meta, keys) {
       const d = m.d;
       if (m.name === "poses") {
         PV.before = d.before; PV.showBefore = !!d.before; PV.sparse = new Float32Array(d.points); PV.center = d.center; PV.radius = d.radius;
-        d.poses.forEach((M, i) => (PV.cams[i].M = M));
+        d.poses.forEach((M, i) => (PV.cams[i].M = M)); PV.idv = d.views || null; if (PV.active >= 0) PV.showPhoto(PV.active);
         PV.setStep("relief", `0 / ${views.length}`);
-        PV.info.poses = d.reverted ? `${d.tracks} nokta; düzeltme güvenilmez çıktı, ARCore konumları kullanılıyor` : d.tracks ? `${d.tracks.toLocaleString("tr-TR")} nokta · hata ${d.rmsBefore.toFixed(2)} → ${d.rmsAfter.toFixed(2)} piksel (kırmızı: ARCore'un verdiği, yeşil: düzeltilmiş konum)` : "ARCore konumları";
+        PV.info.poses = d.reverted ? `${d.tracks} nokta; düzeltme güvenilmez çıktı, ARCore konumları kullanılıyor` : d.tracks ? `${d.tracks.toLocaleString("tr-TR")} nokta${d.idTracks ? ` (${d.idTracks.toLocaleString("tr-TR")} kimlikli)` : ""} · hata ${d.rmsBefore.toFixed(2)} → ${d.rmsAfter.toFixed(2)} piksel (kırmızı: ARCore'un verdiği, yeşil: düzeltilmiş konum)` : "ARCore konumları";
       } else if (m.name === "relief") {
         PV.relief.push(d); nRel++; PV.active = d.i; PV.showPhoto(d.i); PV.showDepth(d);
         PV.setStep("relief", `${nRel} / ${views.length}`);
@@ -663,9 +680,9 @@ async function importObject(id, base, meta, keys) {
     else if (m.type === "done") {
       stop();
       if (!m.mesh.vcount) { show("#home"); alert("Fotoğraflardan yüzey çıkarılamadı. Nesneyi ekranın ortasında tutarak, desenli bir zeminde ve yavaşça tekrar dene."); return; }
-      const ms = performance.now() - t0;
-      openResult(m.mesh, null, { title: id, source: "object", ms, object: { stats: m.stats, bounds: m.bounds, voxel: m.voxel, photos: sel.length, total: keys.length, preset: settings.obj, threads: nHelp + 1, ms }, native: { id, meta } });
-      current.meta.camPath = m.poses.map((M) => [M[12], M[13], M[14]]); updateExportButtons();
+      const ms = performance.now() - t0, seg = m.object && m.object.mesh.vcount > 500 ? m.object : null;
+      openResult(seg ? seg.mesh : m.mesh, null, { title: id, source: "object", ms, object: { stats: m.stats, bounds: m.bounds, voxel: m.voxel, photos: sel.length, total: keys.length, preset: settings.obj, threads: nHelp + 1, ms, ids: idTracks.length, seg: seg ? { planeY: seg.planeY, tiltDeg: seg.tiltDeg, size: seg.size, parts: seg.parts, removedTris: seg.removedTris } : null, segMesh: seg ? seg.mesh : null, fullMesh: m.mesh, showFull: !seg }, native: { id, meta } });
+      current.meta.camPath = m.poses.map((M) => [M[12], M[13], M[14]]); current.meta.camPoses = m.poses; updateExportButtons();
       log(`Nesne modeli ${(ms / 1000).toFixed(0)} sn: ${sel.length} foto, ${m.stats.kept.toLocaleString("tr-TR")} tutarlı derinlik pikseli, ${m.mesh.tcount.toLocaleString("tr-TR")} üçgen, ${nHelp + 1} iş parçacığı.`);
     }
   };
@@ -1086,6 +1103,7 @@ function renderObjectDims(o) {
   const ax = [[], [], []], step = Math.max(1, Math.floor(m.vcount / 40000));
   for (let i = 0; i < m.vcount; i += step) for (let k = 0; k < 3; k++) ax[k].push(m.pos[i * 3 + k]);
   const span = ax.map((a) => { a.sort((x, y) => x - y); return a[Math.floor(a.length * 0.99)] - a[Math.floor(a.length * 0.01)]; });
+  if (o.seg && !o.showFull) o.seg.size.forEach((v, k) => (span[k] = v)); // nesne: masa düzlemine göre (yükseklik = masa yüzeyinden)
   const cm = (v) => (v * 100).toLocaleString("tr-TR", { maximumFractionDigits: 1 }) + " cm";
   const items = [[cm(span[0]) + " × " + cm(span[2]), "Genişlik × derinlik"], [cm(span[1]), "Yükseklik"], [m.tcount.toLocaleString("tr-TR"), "Üçgen"], [(o.voxel * 1000).toFixed(1) + " mm", "Ayrıntı (voksel)"]];
   $("#dims").innerHTML = items.map(([v, l]) => `<div class="metric"><b>${esc(v)}</b><small>${esc(l)}</small></div>`).join("");
@@ -1098,9 +1116,17 @@ function renderObjectDims(o) {
     "Ölçek ARCore'dan gelir (metre); küçük nesnelerde boyut hatası birkaç mm olabilir.",
     `Nesne küresi: yarıçap ${(o.bounds.radius * 100).toFixed(0)} cm, kamera uzaklığı ${(o.bounds.camDist * 100).toFixed(0)} cm.`,
   ];
+  if (o.ids) notes.splice(2, 0, `Telefon ${o.ids.toLocaleString("tr-TR")} noktayı kimliğiyle kareden kareye izledi; her noktanın hangi fotoğrafta, hangi pikselde olduğu konum hesabında kullanıldı.`);
+  if (o.seg) notes.unshift(o.showFull ? "Masa ve arka plan gösteriliyor." : `Nesne masadan ayrıldı: masa yüzeyi bulundu, altı ve masa atıldı (${o.seg.removedTris.toLocaleString("tr-TR")} üçgen); ${o.seg.parts} parça nesne olarak tutuldu.`);
+  else notes.unshift("Belirgin bir masa/zemin yüzeyi bulunamadı; model olduğu gibi gösteriliyor.");
   if (ps && ps.tracks < 150) notes.push("⚠ Az eşleşen nokta bulundu: nesne ya da zemin çok düz/desensiz olabilir. Desenli bir zemin (gazete, halı) üstünde tekrar dene.");
   if (st.total && st.kept / st.total < 0.25) notes.push("⚠ Fotoğrafların çoğu birbiriyle tutarsız: hareket bulanıklığı, parlak yüzey ya da konum hatası olabilir. Daha yavaş dön.");
-  $("#dimsNote").innerHTML = notes.map((t) => `<li>${esc(t)}</li>`).join("");
+  $("#dimsNote").innerHTML = notes.map((t) => `<li>${esc(t)}</li>`).join("") + (o.seg ? `<li><button id="objToggle">${o.showFull ? "Yalnızca nesneyi göster" : "Masayı ve arka planı da göster"}</button></li>` : "");
+  if (o.seg) $("#objToggle").onclick = () => {
+    o.showFull = !o.showFull; const mesh = o.showFull ? o.fullMesh : o.segMesh;
+    current.mesh = current.raw = mesh; $("#viewerInfo").textContent = `${mesh.tcount.toLocaleString("tr-TR")} üçgen`;
+    setupViewer(mesh, null); setView("ham"); renderObjectDims(o);
+  };
 }
 function renderDims(room, meta) {
   const notes = [];

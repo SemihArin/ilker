@@ -74,14 +74,61 @@ function surfaceSamples(n, rng) {
   }
   return out;
 }
+/**
+ * Telefondaki kimlikli takibin (KLT) benzeri: yüzey noktaları çekim sırasıyla ardışık görüşlerde, görünür oldukları
+ * sürece aynı kimlikle izlenir (iz rastgele kopar), konumlar gerçek pozdan + gürültü; bir kısmı aykırı.
+ */
+function makeIdTracks(views, n, o) {
+  let seed = o.seed || 11; const rng = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  const gauss = () => { let s = 0; for (let k = 0; k < 6; k++) s += rng(); return (s - 3) / Math.sqrt(0.5); };
+  const pts = surfaceSamples(Math.round(n * 0.6), rng);
+  while (pts.length < n) { const r = 0.3 * Math.sqrt(rng()), a = rng() * 2 * Math.PI, p = [r * Math.cos(a), 0, r * Math.sin(a)]; if (surfDist(p) < 1e-6 && raycast([p[0], 1, p[2]], [0, -1, 0]).t > 0.999) pts.push(p); }
+  const tracks = []; let id = 1;
+  for (const X of pts) {
+    let cur = null;
+    views.forEach((v, i) => {
+      const Mi = C.invertRigid(v.Mtrue), x = Mi[0] * X[0] + Mi[4] * X[1] + Mi[8] * X[2] + Mi[12], y = Mi[1] * X[0] + Mi[5] * X[1] + Mi[9] * X[2] + Mi[13], z = Mi[2] * X[0] + Mi[6] * X[1] + Mi[10] * X[2] + Mi[14];
+      let vis = z < -0.01;
+      const u = vis ? v.fx * (x / -z) + v.cx : 0, vv = vis ? v.cy - v.fy * (y / -z) : 0;
+      if (vis && (u < 8 || vv < 8 || u > v.W - 8 || vv > v.H - 8)) vis = false;
+      if (vis) { const e = [v.Mtrue[12], v.Mtrue[13], v.Mtrue[14]], d = [X[0] - e[0], X[1] - e[1], X[2] - e[2]], L = Math.hypot(...d); vis = raycast(e, d.map((q) => q / L)).t > L - 0.002; }
+      if (!vis || rng() < (o.breakP ?? 0.08)) { if (cur && cur.obs.length >= 2) tracks.push(cur); cur = null; if (!vis) return; }
+      if (!cur) cur = { id: id++, obs: [] };
+      const out = rng() < (o.outlier ?? 0.02);
+      cur.obs.push({ i, u: u + (out ? (rng() - 0.5) * 30 : gauss() * (o.px ?? 0.2)), v: vv + (out ? (rng() - 0.5) * 30 : gauss() * (o.px ?? 0.2)) });
+    });
+    if (cur && cur.obs.length >= 2) tracks.push(cur);
+  }
+  return tracks;
+}
+// en iyi katı hizalama (kamera merkezleri, Kabsch / kutupsal ayrışım): kaymış ARCore çerçevesindeki modeli gerçeğe oturtur
+function alignToTruth(poses, views) {
+  const A = poses.map((M) => [M[12], M[13], M[14]]), Bt = views.map((v) => [v.Mtrue[12], v.Mtrue[13], v.Mtrue[14]]), n = A.length;
+  const ca = [0, 1, 2].map((k) => A.reduce((s, p) => s + p[k], 0) / n), cb = [0, 1, 2].map((k) => Bt.reduce((s, p) => s + p[k], 0) / n);
+  const H = [0, 0, 0, 0, 0, 0, 0, 0, 0]; for (let i = 0; i < n; i++) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) H[r * 3 + c] += (A[i][r] - ca[r]) * (Bt[i][c] - cb[c]);
+  let R = [H[0], H[3], H[6], H[1], H[4], H[7], H[2], H[5], H[8]];
+  const inv = (m) => { const [a, b, c, d, e, f, g, h, i] = m, A0 = e * i - f * h, B0 = f * g - d * i, C0 = d * h - e * g, det = a * A0 + b * B0 + c * C0; return [A0 / det, (c * h - b * i) / det, (b * f - c * e) / det, B0 / det, (a * i - c * g) / det, (c * d - a * f) / det, C0 / det, (b * g - a * h) / det, (a * e - b * d) / det]; };
+  for (let it = 0; it < 40; it++) { const Ri = inv(R); R = R.map((v, k) => (v + Ri[(k % 3) * 3 + Math.floor(k / 3)]) / 2); }
+  const ap = (p) => { const x = p[0] - ca[0], y = p[1] - ca[1], z = p[2] - ca[2]; return [R[0] * x + R[1] * y + R[2] * z + cb[0], R[3] * x + R[4] * y + R[5] * z + cb[1], R[6] * x + R[7] * y + R[8] * z + cb[2]]; };
+  ap.deg = (Math.acos(Math.max(-1, Math.min(1, (R[0] + R[4] + R[8] - 1) / 2))) * 180) / Math.PI;
+  return ap;
+}
 function makeOrbit(opts = {}) {
   const W = opts.W || 640, H = opts.H || 480, f = opts.f || 520, cx = W / 2, cy = H / 2, R = opts.radius || 0.4, target = [0, 0.08, 0];
   let seed = opts.seed || 3; const rng = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
   const rings = opts.rings || [[25, 24], [50, 16]], views = [];
+  let drift = null;
   for (const [elev, n] of rings) for (let k = 0; k < n; k++) {
     const az = (2 * Math.PI * k) / n + elev * 0.01, el = (elev * Math.PI) / 180;
     const eye = [target[0] + R * Math.cos(el) * Math.sin(az), target[1] + R * Math.sin(el), target[2] + R * Math.cos(el) * Math.cos(az)];
     let M = C.invertRigid(C.lookAt(eye, target, [0, 1, 0]));
+    if (opts.poseDrift) { // ARCore kayması: çekim sırasında biriken (rastgele yürüyüş) konum mm/açı derece her görüşte
+      const [ts, as] = opts.poseDrift; drift = drift || { t: [0, 0, 0], r: [0, 0, 0] };
+      for (let a = 0; a < 3; a++) { drift.t[a] += (rng() - 0.5) * 2 * ts; drift.r[a] += (rng() - 0.5) * 2 * as * Math.PI / 180; }
+      const [rx, ry, rz] = drift.r, th = Math.hypot(rx, ry, rz) || 1e-12, kx = rx / th, ky = ry / th, kz = rz / th, c = Math.cos(th), s = Math.sin(th), v = 1 - c;
+      const Rd = new Float32Array([c + kx * kx * v, ky * kx * v + kz * s, kz * kx * v - ky * s, 0, kx * ky * v - kz * s, c + ky * ky * v, kz * ky * v + kx * s, 0, kx * kz * v + ky * s, ky * kz * v - kx * s, c + kz * kz * v, 0, drift.t[0], drift.t[1], drift.t[2], 1]);
+      M = C.mul4(Rd, M); // dünya çerçevesinde kayma
+    }
     if (opts.poseNoise) { // ARCore poz hatası: ~ konum mm, açı derece
       const [tn, an] = opts.poseNoise, a = (rng() - 0.5) * 2 * an * Math.PI / 180, ax = rng() * 2 * Math.PI;
       const c = Math.cos(a), s = Math.sin(a), ux = Math.cos(ax), uy = Math.sin(ax);
@@ -100,6 +147,6 @@ function makeOrbit(opts = {}) {
     }
     views.push({ rgba, W, H, fx: f, fy: f, cx, cy, M, Mtrue });
   }
-  return { views, target, surfDist, surfaceSamples, shapes };
+  return { views, target, surfDist, surfaceSamples, shapes, raycast, idTracks: (n, o2) => makeIdTracks(views, n, o2 || {}) };
 }
-module.exports = { makeOrbit };
+module.exports = { alignToTruth, makeOrbit };

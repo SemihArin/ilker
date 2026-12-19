@@ -13,6 +13,27 @@ derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek m
 (SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
 3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
 
+## Kimlikli noktalar, ortak konum çözümü ve nesneyi masadan ayırma (v11)
+
+Gerçek v10.6 taramasında 72 fotoğrafta yalnızca 263 nokta eşleşebildi; fotoğraflar 3–4 kümeye ayrıldı ve model parça parça çıktı. Sebep: fotoğraflar arası eşleştirme ARCore'un konumuna dayanıyordu, konum kayınca eşleşme bulunamıyordu.
+
+- **Noktaların kimliği (telefonda):** telefon artık *her kamera karesinde* köşe noktalarını bulup kareden kareye izliyor (piramitli Lucas–Kanade; ileri-geri denetimi). Her noktanın kalıcı bir kimliği var. Bir fotoğraf çekildiğinde o fotoğrafta görünen her noktanın kimliği ve pikseli kayda yazılıyor: "nokta #2320 şu fotoğrafta şu pikselde". Kareler arası hareket küçük olduğu için bu eşleşme ARCore'un konumuna hiç dayanmıyor.
+- **Ortak konum çözümü:** önceki sürüm fotoğrafları teker teker düzeltiyordu; zincir boyunca biriken kaymayı dağıtamıyordu. Artık tüm fotoğraflar ve tüm noktalar aynı anda çözülüyor (Levenberg–Marquardt, Schur tamamlayıcısı; Triggs ve ark.). Her nokta için "bu nokta bu fotoğrafta bu açıdan şurada görüldü → o halde şu uzaklıkta" hesabı tüm fotoğraflarla birlikte yapılıyor.
+- **Nesneyi tanıma:** nesnenin altındaki masa yüzeyi bulunuyor (yukarı bakan en büyük düzlem; tam yatay olması gerekmiyor, eğimi ölçülüyor), masa ve altı atılıyor, kameraların etrafında döndüğü merkezdeki parça nesne olarak tutuluyor. Boyutlar masaya göre; yükseklik masa yüzeyinden. Sonuç ekranındaki düğmeyle masa geri gösterilebiliyor. Telefon ARCore'un yatay düzlemini de kaydediyor; masa seçiminde ipucu olarak kullanılıyor.
+- **İşlem ekranı:** fotoğrafın üstünde o fotoğrafta görülen noktalar renkli (aynı nokta her fotoğrafta aynı renk); beyaz halkalı nokta için "nokta #id N fotoğrafta görüldü → bu kameradan X cm uzakta" yazıyor.
+
+Sentetik sonuçlar (gerçek telefonda denenmedi):
+
+| Durum | ARCore (göreli açı hatası) | Önceki çözüm | v11 |
+|---|---|---|---|
+| Kayma 1,5 mm / 0,12° her foto | 0,374° | 0,120° | 0,000° |
+| Kayma 4 mm / 0,4° her foto | 1,247° | 0,599° | 0,000° |
+| Aynı kayma, yalnızca 60 görüntü noktası + kimlikli izler | 1,247° | — | 0,000° |
+
+Kayma 3 mm / 0,3° her fotoğraf, 60 görüntü noktası + kimlikli izler: model medyan 0,54 mm (kendi çerçevesinde), nesne 19,1 × 22,0 × 12,4 cm (gerçek 18 × 22 × 12). Kaymasız: masa 0,4 mm hatayla bulundu, nesne 18,8 × 21,6 × 12,2 cm.
+
+Sınır: model ARCore'un yerçekimi ve ölçek çerçevesinde kalır; kayma modeli bütün olarak 1–2° eğebilir (masa eğimi sonuç ekranında ölçülür, boyutlar masaya göre verilir).
+
 ## Nesne modu düzeltmesi ve işlem ekranı (v10.6)
 
 - **İlk gerçek nesne taraması başarısızdı:** model 5,9 × 3,9 cm'lik birkaç parçaydı. Muhtemel sebep: nesne küresinin

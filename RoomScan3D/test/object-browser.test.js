@@ -4,10 +4,13 @@ const assert = require("assert");
 const path = require("path");
 const { chromium } = require("playwright");
 const C = require("../scan-core.js");
-const { makeOrbit } = require("./object-scene.js");
+const { makeOrbit, alignToTruth } = require("./object-scene.js");
 
 (async () => {
-  const sc = makeOrbit({ poseNoise: [0.002, 0.2] });
+  const sc = makeOrbit({ poseNoise: [0.002, 0.2], poseDrift: [0.0015, 0.12] });
+  // telefonun kimlikli noktaları (KLT benzetimi): her anahtar karede {id, u, v}
+  const idt = sc.idTracks(1500), obsOf = sc.views.map(() => ({ id: [], u: [], v: [] }));
+  for (const t of idt) for (const o of t.obs) { const q = obsOf[o.i]; q.id.push(t.id); q.u.push(+o.u.toFixed(2)); q.v.push(+o.v.toFixed(2)); }
   const id = "nesne_test", files = new Map();
   const browser = await chromium.launch({ args: ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
   // JPEG kodlama: tarayıcının kendisiyle (telefondaki gibi kayıplı JPEG)
@@ -24,7 +27,7 @@ const { makeOrbit } = require("./object-scene.js");
     const file = `keys/k${String(i + 1).padStart(5, "0")}.jpg`;
     files.set(file, Buffer.from(b64, "base64"));
     // merkez derinliği: v10.5'te nesne küresini birkaç cm'ye küçülten durum (ön yüz ≈ eksen kesişimi)
-    keys.push({ frame: i, file, W: v.W, H: v.H, fx: v.fx, fy: v.fy, cx: v.cx, cy: v.cy, sharp: 100, pose: Array.from(v.M), centerDepth: 0.39 });
+    keys.push({ frame: i, file, W: v.W, H: v.H, fx: v.fx, fy: v.fy, cx: v.cx, cy: v.cy, sharp: 100, pose: Array.from(v.M), centerDepth: 0.39, obs: obsOf[i] });
   }
   await enc.close();
   console.log(`  ${keys.length} JPEG hazır`);
@@ -68,10 +71,12 @@ const { makeOrbit } = require("./object-scene.js");
   const poll = setInterval(async () => { try { const b = await page.textContent("#busy"); if (b !== lastBusy) { lastBusy = b; if (/haritası \d+\/\d+ \(/.test(b) || /konum/i.test(b)) process.stdout.write("  · " + b + "\n"); } } catch {} }, 4000);
   // işlem ekranı: fotoğraflar konumlarında, kabartmalar birikiyor
   await page.waitForFunction(() => typeof AR !== "undefined" && AR.procView && AR.procView.relief.length >= 10, null, { timeout: 900000, polling: 500 });
-  const pv = await page.evaluate(() => ({ cams: AR.procView.cams.length, thumbs: AR.procView.thumbs.length, sparse: AR.procView.sparse ? AR.procView.sparse.length / 3 : 0, relief: AR.procView.relief.length, steps: document.querySelector("#procSteps").textContent, vis: !document.querySelector("#proc").classList.contains("hidden") }));
+  const pv = await page.evaluate(() => ({ cams: AR.procView.cams.length, thumbs: AR.procView.thumbs.length, sparse: AR.procView.sparse ? AR.procView.sparse.length / 3 : 0, relief: AR.procView.relief.length, steps: document.querySelector("#procSteps").textContent, cap: document.querySelector("#procPhotoCap").textContent, vis: !document.querySelector("#proc").classList.contains("hidden") }));
   console.log("  işlem ekranı:", JSON.stringify(pv));
   assert(pv.vis && pv.cams === 40 && pv.thumbs === 40 && pv.sparse > 100 && pv.relief >= 10, "işlem ekranı görselleştirmesi");
   assert(/✓ Noktalar eşleştiriliyor/.test(pv.steps), "konum adımı tamamlandı olarak işaretli");
+  assert(/kimlikli/.test(pv.steps), "kimlikli izler kullanılmalı: " + pv.steps);
+  assert(/nokta #\d+ \d+ fotoğrafta görüldü → bu kameradan [\d.]+ cm uzakta/.test(pv.cap), "nokta kimliği ve uzaklığı gösterilmeli: " + pv.cap);
   await page.screenshot({ path: (process.env.SHOT || "/tmp/object-browser.png").replace(/\.png$/, "_proc.png") });
   await page.waitForFunction(() => !document.querySelector("#result").classList.contains("hidden") || window.__failed, null, { timeout: 1500000, polling: 2000 });
   clearInterval(poll);
@@ -86,10 +91,22 @@ const { makeOrbit } = require("./object-scene.js");
   const tri = await page.evaluate(() => current.mesh.tcount);
   assert(tri > 20000, "yeterince ayrıntılı model: " + tri);
   const span = await page.evaluate(() => { const p = current.mesh.pos; let a = Infinity, b = -Infinity; for (let i = 0; i < p.length; i += 3) { a = Math.min(a, p[i]); b = Math.max(b, p[i]); } return b - a; });
-  assert(span > 0.25, "nesne kesilmemeli (genişlik " + span.toFixed(3) + " m)");
+  assert(span > 0.16 && span < 0.22, "nesne masadan ayrılmalı ve kesilmemeli (genişlik " + span.toFixed(3) + " m, gerçek 0.18)");
+  assert(/Nesne masadan ayrıldı/.test(notes), "masa ayrımı raporlanmalı");
+  assert(/noktayı kimliğiyle kareden kareye izledi/.test(notes), "kimlikli izler raporlanmalı");
+  const hgt = await page.evaluate(() => [...document.querySelectorAll("#dims .metric")].find((e) => /Yükseklik/.test(e.textContent)).querySelector("b").textContent);
+  console.log("  nesne yüksekliği (masadan): " + hgt);
+  assert(Math.abs(parseFloat(hgt.replace(",", ".")) - 22) < 1.5, "yükseklik ≈ 22 cm: " + hgt);
+  await page.screenshot({ path: (process.env.SHOT || "/tmp/object-browser.png").replace(/\.png$/, "_obj.png") });
+  await page.click("#objToggle");
+  const spanFull = await page.evaluate(() => { const p = current.mesh.pos; let a = Infinity, b = -Infinity; for (let i = 0; i < p.length; i += 3) { a = Math.min(a, p[i]); b = Math.max(b, p[i]); } return b - a; });
+  assert(spanFull > 0.25, "masayla birlikte model geniş olmalı: " + spanFull.toFixed(3));
+  await page.click("#objToggle");
   // doğruluk: köşeler gerçek yüzeye yakın mı?
   const pos = await page.evaluate(() => { const p = current.mesh.pos, out = []; const st = Math.max(1, Math.floor(p.length / 3 / 4000)); for (let i = 0; i < p.length / 3; i += st) out.push([p[i * 3], p[i * 3 + 1], p[i * 3 + 2]]); return out; });
-  const d = pos.map((X) => sc.surfDist(X)).sort((a, b) => a - b);
+  // kayma benzetimi var: model ARCore'un kaymış çerçevesinde; en iyi katı hizalamadan sonra değerlendir
+  const ap = alignToTruth(await page.evaluate(() => current.meta.camPoses), sc.views);
+  const d = pos.map((X) => sc.surfDist(ap(X))).sort((a, b) => a - b);
   console.log(`  doğruluk (JPEG, tarayıcı): medyan ${(d[d.length >> 1] * 1000).toFixed(2)} mm, %90 ${(d[Math.floor(d.length * 0.9)] * 1000).toFixed(2)} mm`);
   assert(d[d.length >> 1] < 0.0012, "medyan < 1.2 mm");
   await page.click("#dlObj");

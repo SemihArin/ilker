@@ -65,8 +65,9 @@ async function runMain(m) {
     });
   }
   const res = st.finish(maps);
-  const mesh = res.mesh;
-  post({ type: "done", mesh, stats: res.stats, bounds: res.bounds, voxel: res.voxel, poses: res.poses.map((M) => Array.from(M)) }, mesh.vcount ? [mesh.pos.buffer, mesh.nor.buffer, mesh.col.buffer, mesh.idx.buffer] : []);
+  const mesh = res.mesh, ob = res.object;
+  const bufs = (q) => (q && q.vcount ? [q.pos.buffer, q.nor.buffer, q.col.buffer, q.idx.buffer] : []);
+  post({ type: "done", mesh, object: ob ? { mesh: ob.mesh, planeY: ob.planeY, tiltDeg: ob.tiltDeg, size: ob.size, parts: ob.parts, removedTris: ob.removedTris } : null, stats: res.stats, bounds: res.bounds, voxel: res.voxel, poses: res.poses.map((M) => Array.from(M)) }, bufs(mesh).concat(bufs(ob && ob.mesh)));
 }
 
 self.onmessage = (e) => {
