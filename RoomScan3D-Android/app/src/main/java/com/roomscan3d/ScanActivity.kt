@@ -84,6 +84,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     private var installRequested = false
     private val bg = BackgroundRenderer()
     private val cloud = PointCloudRenderer()
+    private val planeR = PlaneRenderer()
     private val io = Executors.newSingleThreadExecutor()
     // nesne modu: kimlikli nokta takibi her karede ayrı iş parçacığında (meşgulse ara kare atlanır, anahtar kare atlanmaz)
     private val trackExec = Executors.newSingleThreadExecutor()
@@ -159,6 +160,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         val clearBtn = Button(this).apply { text = "Noktaları sil"; setOnClickListener { glView.queueEvent { cloud.clear() } } }
         val finishBtn = Button(this).apply { text = "Bitir"; setOnClickListener { finishScan() } }
         bar.addView(pauseBtn); bar.addView(clearBtn); bar.addView(finishBtn)
+        if (!objectMode) bar.addView(Button(this).apply { text = "Yüzeyler: açık"; setOnClickListener { showPlanes = !showPlanes; text = if (showPlanes) "Yüzeyler: açık" else "Yüzeyler: kapalı" } })
         if (room) {
             resumeBtn = Button(this).apply { text = "Yeni bölge"; visibility = android.view.View.GONE; setOnClickListener { live?.evaluateJavascript("liveResume()", null); visibility = android.view.View.GONE } }
             bar.addView(resumeBtn)
@@ -210,7 +212,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                 cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                 cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED
                 // nesne modunda masa/zemin yüzeyini ARCore'un kendisi de bulsun (nesneyi masadan ayırmak için)
-                cfg.planeFindingMode = if (objectMode) Config.PlaneFindingMode.HORIZONTAL else Config.PlaneFindingMode.DISABLED
+                cfg.planeFindingMode = if (objectMode) Config.PlaneFindingMode.HORIZONTAL else Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL // oda: zemin, masa, tavan ve duvar düzlemlerini ARCore da tanısın
                 s.configure(cfg)
                 session = s
             } catch (e: UnavailableException) { fail("ARCore kullanılamıyor: ${e.javaClass.simpleName}"); return }
@@ -244,7 +246,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
     // ---------------- GL ----------------
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0f, 0f, 0f, 1f)
-        bg.create(); cloud.create()
+        bg.create(); cloud.create(); planeR.create()
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -274,9 +276,66 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             if (scanning && !finishing) try { process(frame, cam) } catch (e: Exception) { diag[D_ERR]++; lastErr = "${e.javaClass.simpleName}: ${e.message ?: ""} @ ${e.stackTrace.firstOrNull()?.let { "${it.fileName}:${it.lineNumber}" } ?: ""}" }
             cam.getProjectionMatrix(proj, 0, 0.05f, 50f); cam.getViewMatrix(view, 0)
             Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+            if (!objectMode) {
+                if (hudTick % 15 == 0 || planeList.isEmpty()) updatePlanes(s, cam)
+                if (showPlanes) planeR.draw(planeList, mvp)
+            }
             cloud.draw(mvp, viewH * 0.006f)
         }
         if (++hudTick % 10 == 0) runOnUiThread { updateHud() }
+    }
+
+    // ---- Zemin tanıma: ARCore düzlemleri (oda modları) ----
+    @Volatile private var planeList: List<Pair<Plane, Int>> = emptyList()
+    @Volatile private var floorY = Float.NaN
+    @Volatile private var floorArea = 0f
+    @Volatile private var camAboveFloor = Float.NaN
+    @Volatile private var nWalls = 0
+    @Volatile private var nTables = 0
+    @Volatile private var ceilingSeen = false
+    @Volatile private var planeJson = JSONArray()
+    @Volatile private var showPlanes = true
+
+    private fun polyArea(p: Plane): Float {
+        val poly = p.polygon ?: return 0f; val n = poly.limit() / 2; if (n < 3) return 0f
+        var a = 0f; for (i in 0 until n) { val j = (i + 1) % n; a += poly.get(i * 2) * poly.get(j * 2 + 1) - poly.get(j * 2) * poly.get(i * 2 + 1) }
+        return kotlin.math.abs(a) / 2
+    }
+
+    /** Düzlemleri sınıflandır: zemin = kameranın en az 40 cm altındaki en alçak büyük yatay yüzey (±10 cm kümesi). */
+    private fun updatePlanes(s: Session, cam: Camera) {
+        val camY = cam.pose.ty()
+        val all = s.getAllTrackables(Plane::class.java).filter { it.trackingState == TrackingState.TRACKING && it.subsumedBy == null }
+        val ups = all.filter { it.type == Plane.Type.HORIZONTAL_UPWARD_FACING }.map { it to polyArea(it) }
+        val floorCands = ups.filter { it.second >= 0.3f && it.first.centerPose.ty() < camY - 0.4f }
+        val lowest = floorCands.minOfOrNull { it.first.centerPose.ty() }
+        val floorSet = if (lowest == null) emptyList() else floorCands.filter { it.first.centerPose.ty() < lowest + 0.1f }
+        var fa = 0f; var fy = 0f; for ((p, a) in floorSet) { fa += a; fy += a * p.centerPose.ty() }
+        val out = ArrayList<Pair<Plane, Int>>(); val js = JSONArray()
+        var walls = 0; var tables = 0; var ceil = false
+        for (p in all) {
+            val a = polyArea(p)
+            val kind = when (p.type) {
+                Plane.Type.HORIZONTAL_UPWARD_FACING -> if (floorSet.any { it.first == p }) 0 else { if (a >= 0.1f) tables++; 1 }
+                Plane.Type.HORIZONTAL_DOWNWARD_FACING -> { ceil = true; 2 }
+                else -> { if (a >= 0.3f) walls++; 3 }
+            }
+            out.add(p to kind)
+            // kayıt: dünya koordinatlarında düzlem (merkez, normal, alan, çokgen)
+            val pose = p.centerPose; val poly = p.polygon; val n = (poly?.limit() ?: 0) / 2
+            val pts = JSONArray(); val step = maxOf(1, n / 32)
+            if (poly != null) for (i in 0 until n step step) { val w = pose.transformPoint(floatArrayOf(poly.get(i * 2), 0f, poly.get(i * 2 + 1))); pts.put(JSONArray(listOf(w[0].toDouble(), w[1].toDouble(), w[2].toDouble()))) }
+            val ny = pose.getTransformedAxis(1, 1f)
+            js.put(JSONObject().apply {
+                put("type", when (p.type) { Plane.Type.HORIZONTAL_UPWARD_FACING -> "up"; Plane.Type.HORIZONTAL_DOWNWARD_FACING -> "down"; else -> "vertical" })
+                put("floor", kind == 0); put("y", pose.ty().toDouble()); put("area", a.toDouble())
+                put("center", JSONArray(listOf(pose.tx().toDouble(), pose.ty().toDouble(), pose.tz().toDouble())))
+                put("normal", JSONArray(listOf(ny[0].toDouble(), ny[1].toDouble(), ny[2].toDouble())))
+                put("polygon", pts)
+            })
+        }
+        planeList = out; planeJson = js; nWalls = walls; nTables = tables; ceilingSeen = ceil
+        if (fa > 0f) { floorY = fy / fa; floorArea = fa; camAboveFloor = camY - floorY } else camAboveFloor = Float.NaN
     }
 
     private fun updateHud() {
@@ -294,6 +353,11 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             else sb.append("\nİzlenen nokta: $trackCount (kimlikli, toplam ${tracker.born}) · Nesne çevresi: %${(orbit.total() * 100).roundToInt()} · alt %${(orbit.ringFraction(0) * 100).roundToInt()} · orta %${(orbit.ringFraction(1) * 100).roundToInt()} · üst %${(orbit.ringFraction(2) * 100).roundToInt()} · uzaklık ${fmtM(orbit.distance(lastRecPose ?: FloatArray(16)))}")
         }
         else sb.append("\n${cloud.size} doğrulanmış nokta (${cloud.map.count - cloud.size} aday, ${cloud.map.removed} boşlukta kalan silindi)")
+        if (!objectMode) {
+            sb.append(if (floorY.isNaN()) "\nZemin aranıyor: telefonu biraz aşağı eğ"
+                else "\nZemin tanındı: ${"%.1f".format(floorArea)} m² · telefon zeminden ${fmtM(camAboveFloor)} yukarıda")
+            sb.append(" · duvar düzlemi $nWalls" + (if (nTables > 0) " · masa/yüzey $nTables" else "") + (if (ceilingSeen) " · tavan görüldü" else ""))
+        }
         if (scanning && frames == 0) {
             sb.append("\nTanı (kip ${depthModeName.ifEmpty { "?" }}): ham derinlik yok ${diag[D_NORAW]} · aynı derinlik ${diag[D_STALE]} · hızlı ${diag[D_FAST]} · hareketsiz ${diag[D_STILL]} · güven yok ${diag[D_NOCONF]} · hata ${diag[D_ERR]} · renk yok ${diag[D_NOCOLOR]} · kenar rampası ${diag[D_RAMP]}")
         }
@@ -559,6 +623,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                 })
                 put("created", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()))
             }
+            if (!objectMode && planeJson.length() > 0) meta.put("arPlanes", planeJson)
             if (objectMode) {
                 trackExec.shutdown(); try { trackExec.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
                 for (k in 0 until keys.length()) keyObs[k]?.let { keys.getJSONObject(k).put("obs", it) }

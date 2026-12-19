@@ -117,3 +117,49 @@ class PointCloudRenderer(val map: PointMap = PointMap()) {
         GLES20.glDisable(GLES20.GL_BLEND)
     }
 }
+
+/**
+ * ARCore'un tanıdığı düzlemler, kamera görüntüsünün üstünde yarı saydam ızgara olarak.
+ * Renk: zemin (en alçak büyük yatay yüzey) yeşil, diğer yatay yüzeyler (masa) camgöbeği, tavan açık mavi, duvarlar mor.
+ */
+class PlaneRenderer {
+    private var prog = 0
+    private var aLoc = -1; private var mLoc = -1; private var cLoc = -1
+    private var buf = floats(2 * 64)
+    private val model = FloatArray(16); private val mvp = FloatArray(16)
+
+    fun create() {
+        prog = program(
+            "attribute vec2 p; uniform mat4 m; varying vec2 lp; void main(){ lp=p; gl_Position=m*vec4(p.x,0.,p.y,1.); }",
+            "precision mediump float; varying vec2 lp; uniform vec4 c; void main(){ vec2 g=abs(fract(lp/0.25)-0.5); float l=step(0.44,max(g.x,g.y)); gl_FragColor=vec4(c.rgb, c.a*(0.35+0.65*l)); }")
+        aLoc = GLES20.glGetAttribLocation(prog, "p"); mLoc = GLES20.glGetUniformLocation(prog, "m"); cLoc = GLES20.glGetUniformLocation(prog, "c")
+    }
+
+    /** kind: 0 zemin, 1 diğer yatay, 2 tavan, 3 duvar */
+    fun draw(planes: List<Pair<com.google.ar.core.Plane, Int>>, vp: FloatArray) {
+        if (prog == 0 || planes.isEmpty()) return
+        GLES20.glEnable(GLES20.GL_BLEND); GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST); GLES20.glDepthMask(false)
+        GLES20.glUseProgram(prog); GLES20.glEnableVertexAttribArray(aLoc)
+        for ((pl, kind) in planes) {
+            val poly = pl.polygon ?: continue
+            val n = poly.limit() / 2; if (n < 3) continue
+            if (buf.capacity() < (n + 2) * 2) buf = floats((n + 2) * 2)
+            buf.clear(); buf.put(0f); buf.put(0f) // üçgen yelpazesi: merkezden (ARCore çokgeni dışbükey)
+            poly.rewind(); for (i in 0 until n) { buf.put(poly.get()); buf.put(poly.get()) }
+            poly.rewind(); buf.put(poly.get(0)); buf.put(poly.get(1)); buf.position(0)
+            pl.centerPose.toMatrix(model, 0); android.opengl.Matrix.multiplyMM(mvp, 0, vp, 0, model, 0)
+            GLES20.glUniformMatrix4fv(mLoc, 1, false, mvp, 0)
+            when (kind) {
+                0 -> GLES20.glUniform4f(cLoc, 0.25f, 0.95f, 0.45f, 0.45f)
+                1 -> GLES20.glUniform4f(cLoc, 0.2f, 0.85f, 0.95f, 0.35f)
+                2 -> GLES20.glUniform4f(cLoc, 0.6f, 0.75f, 1f, 0.3f)
+                else -> GLES20.glUniform4f(cLoc, 0.75f, 0.45f, 1f, 0.28f)
+            }
+            GLES20.glVertexAttribPointer(aLoc, 2, GLES20.GL_FLOAT, false, 0, buf)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_FAN, 0, n + 2)
+        }
+        GLES20.glDisableVertexAttribArray(aLoc)
+        GLES20.glDepthMask(true); GLES20.glDisable(GLES20.GL_BLEND)
+    }
+}

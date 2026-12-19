@@ -641,6 +641,15 @@
     return peaks;
   }
 
+  /** ARCore düzlemlerinden zemin: yukarı bakan, en az 0,5 m² düzlemlerin alan ağırlıklı en alçak kümesi. */
+  function floorFromPlanes(planes) {
+    if (!planes || !planes.length) return null;
+    const up = planes.filter((p) => p.type === "up" && (p.area || 0) >= 0.5).sort((a, b) => a.y - b.y);
+    if (!up.length) return null;
+    const lo = up[0].y, grp = up.filter((p) => p.y < lo + 0.1);
+    let w = 0, y = 0; for (const p of grp) { w += p.area; y += p.area * p.y; }
+    return y / w;
+  }
   function analyzeMesh(mesh, opts = {}) {
     const { pos, nor, vcount: n } = mesh;
     const vs = opts.voxel || 0.03, cell = opts.cell || 0.05;
@@ -655,10 +664,19 @@
       if (ny > 0.85) up.push(y); else if (ny < -0.85) down.push(y);
     }
     const upPeaks = histPeaks(up, 0.02, 0.15 * perM2 * 0.02);
-    if (!upPeaks.length) return { ok: false, reason: "Zemin taranmadı. Telefonu aşağı eğerek zemini tara." };
-    const maxUp = Math.max(...upPeaks.map((p) => p.support));
-    const floorPk = upPeaks.filter((p) => p.support >= 0.25 * maxUp).sort((a, b) => a.c - b.c)[0];
-    const floorY = floorPk.c;
+    // ARCore'un tanıdığı zemin düzlemi (varsa): ağda zemin az taranmış olsa da zemin yüksekliği bilinir
+    const arFloor = floorFromPlanes(opts.arPlanes);
+    if (!upPeaks.length && arFloor == null) return { ok: false, reason: "Zemin taranmadı. Telefonu aşağı eğerek zemini tara." };
+    let floorY, floorSource = "ağ";
+    if (upPeaks.length) {
+      const maxUp = Math.max(...upPeaks.map((p) => p.support));
+      const cand = upPeaks.filter((p) => p.support >= 0.25 * maxUp).sort((a, b) => a.c - b.c);
+      floorY = cand[0].c;
+      if (arFloor != null) { // ARCore zemini ağdaki bir katmanla örtüşüyorsa onu seç (alçak mobilya/halı yerine gerçek zemin)
+        const near = upPeaks.filter((p) => Math.abs(p.c - arFloor) < 0.08).sort((a, b) => b.support - a.support)[0];
+        if (near) { floorY = near.c; floorSource = "ağ + ARCore"; } else if (arFloor < floorY - 0.05) { floorY = arFloor; floorSource = "ARCore"; }
+      }
+    } else { floorY = arFloor; floorSource = "ARCore"; }
     const sortedY = allY.slice().sort();
     let ceilingY, ceilingDetected = false;
     const downPeaks = histPeaks(down, 0.02, 0).filter((p) => p.c > floorY + 1.8);
@@ -985,7 +1003,7 @@
     const counts = { doors: uniq["kapı"].length, windows: uniq["pencere"].length, passages: uniq["açıklık"].length };
     const main = roomsOut[0];
     return Object.assign({}, main, {
-      ok: true, floorY, ceilingY, ceilingDetected, height: H, angle,
+      ok: true, floorY, floorSource, ceilingY, ceilingDetected, height: H, angle,
       rooms: roomsOut, counts, totalArea: roomsOut.reduce((s2, r) => s2 + r.area, 0),
       shellBand: useUp ? "üst+yüksek" : "yüksek", closeRadius: R * cell, furnitureFiltered, wallTop,
       planes: { u: planesU.length, v: planesV.length },
@@ -1601,6 +1619,120 @@
 
   // Temiz parametrik oda modeli: zemin + (isteğe bağlı) tavan + açıklıkları kesilmiş düz duvarlar.
   // Renkler ham mesh'ten örneklenir (duvar başına ortalama). Çıktı mesh biçimi extractMesh ile aynı.
+  /**
+   * Otomatik tamamlama: oda düzeninden (zemin, duvarlar, tavan düzlemleri) taranmamış yüzey hücrelerini bul ve doldur.
+   * Kapı / pencere / geçit boşlukları açık kalır. Dolgunun rengi, aynı yüzeyde taranmış komşu hücrelerden yayılır.
+   * Dolgu yüzeyin 1 cm arkasına konur ve delik kenarında bir hücre taşar: taranmış yüzey önde kalır, çatlak kalmaz.
+   */
+  function autoComplete(res, mesh, opts = {}) {
+    if (!res || !res.ok || !mesh || !mesh.vcount) return null;
+    const cs = opts.cell ?? 0.05, back = opts.back ?? 0.01, tol = opts.tol ?? 0.06;
+    const y0 = res.floorY, y1 = res.ceilingY ?? res.floorY + res.height, H = y1 - y0;
+    // taranmış köşeler: 5 cm kutularda (konum + renk)
+    const bins = new Map(), key = (x, y, z) => `${Math.floor(x / cs)},${Math.floor(y / cs)},${Math.floor(z / cs)}`;
+    for (let i = 0; i < mesh.vcount; i++) { const k = key(mesh.pos[i * 3], mesh.pos[i * 3 + 1], mesh.pos[i * 3 + 2]); let b = bins.get(k); if (!b) bins.set(k, (b = [])); b.push(i); }
+    // kamera rengi var mı? (renksiz ağda köşeler siyahtır: o zaman yüzey türüne göre varsayılan renk)
+    let hasCol = false;
+    if (mesh.col && mesh.col.length) { let lit = 0, n0 = 0; const st = Math.max(1, Math.floor(mesh.vcount / 3000)); for (let i = 0; i < mesh.vcount; i += st, n0++) if (mesh.col[i * 3] + mesh.col[i * 3 + 1] + mesh.col[i * 3 + 2] > 30) lit++; hasCol = lit > n0 * 0.3; }
+    const pos = [], nor = [], col = [], idx = [], mark = [];
+    const stats = { floor: 0, walls: 0, ceiling: 0, surface: 0, scanned: 0 };
+    // bir yüzey: başlangıç O, eksenler U (uzunluk nu), V (uzunluk nv), normal N (odaya bakan); hücre maskesi `skip`
+    const surface = (O, U, nu, V, nv, N, kind, skip) => {
+      const W = Math.max(1, Math.round(nu / cs)), Hh = Math.max(1, Math.round(nv / cs)), du = nu / W, dv = nv / Hh;
+      const cov = new Uint8Array(W * Hh), cr = new Float32Array(W * Hh * 3), valid = new Uint8Array(W * Hh);
+      for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+        const c = j * W + i, a = (i + 0.5) * du, b = (j + 0.5) * dv;
+        if (skip && skip(a, b)) continue;
+        valid[c] = 1;
+        const X = [O[0] + U[0] * a + V[0] * b, O[1] + U[1] * a + V[1] * b, O[2] + U[2] * a + V[2] * b];
+        let r = 0, g = 0, bl = 0, n = 0;
+        for (let k = -1; k <= 1; k++) {
+          const P = [X[0] + N[0] * k * cs, X[1] + N[1] * k * cs, X[2] + N[2] * k * cs], L = bins.get(key(P[0], P[1], P[2])); if (!L) continue;
+          for (const vi of L) {
+            const dx = mesh.pos[vi * 3] - X[0], dy = mesh.pos[vi * 3 + 1] - X[1], dz = mesh.pos[vi * 3 + 2] - X[2];
+            if (Math.abs(dx * N[0] + dy * N[1] + dz * N[2]) > tol) continue;
+            if (Math.abs(dx * U[0] + dy * U[1] + dz * U[2]) > du * 0.75 || Math.abs(dx * V[0] + dy * V[1] + dz * V[2]) > dv * 0.75) continue;
+            n++; if (hasCol) { r += mesh.col[vi * 3]; g += mesh.col[vi * 3 + 1]; bl += mesh.col[vi * 3 + 2]; }
+          }
+        }
+        if (n) { cov[c] = 1; cr[c * 3] = r / n; cr[c * 3 + 1] = g / n; cr[c * 3 + 2] = bl / n; }
+      }
+      // renk yayma: taranmış hücrelerden çok kaynaklı genişlik öncelikli arama
+      const have = cov.slice(), q = [];
+      for (let c = 0; c < W * Hh; c++) if (have[c]) q.push(c);
+      const fb = kind === "floor" ? [150, 140, 128] : kind === "ceiling" ? [225, 225, 222] : [200, 196, 188];
+      if (!q.length || !hasCol) for (let c = 0; c < W * Hh; c++) if (!have[c]) { cr[c * 3] = fb[0]; cr[c * 3 + 1] = fb[1]; cr[c * 3 + 2] = fb[2]; have[c] = 1; }
+      for (let h = 0; h < q.length; h++) {
+        const c = q[h], i = c % W, j = (c / W) | 0;
+        for (const [a, b] of [[i - 1, j], [i + 1, j], [i, j - 1], [i, j + 1]]) {
+          if (a < 0 || b < 0 || a >= W || b >= Hh) continue; const e = b * W + a; if (have[e]) continue;
+          // komşuların ortalaması (yumuşak geçiş)
+          let r = 0, g = 0, bl = 0, n = 0;
+          for (const [x, y] of [[a - 1, b], [a + 1, b], [a, b - 1], [a, b + 1]]) { if (x < 0 || y < 0 || x >= W || y >= Hh) continue; const f = y * W + x; if (!have[f]) continue; r += cr[f * 3]; g += cr[f * 3 + 1]; bl += cr[f * 3 + 2]; n++; }
+          cr[e * 3] = r / n; cr[e * 3 + 1] = g / n; cr[e * 3 + 2] = bl / n; have[e] = 1; q.push(e);
+        }
+      }
+      // doldurulacak hücreler: taranmamış ve geçerli; kenarda bir hücre taşma (çatlak kalmasın)
+      const fill = new Uint8Array(W * Hh); let nf = 0, nv0 = 0, ns = 0;
+      for (let c = 0; c < W * Hh; c++) if (valid[c]) { nv0++; if (cov[c]) ns++; }
+      for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+        const c = j * W + i; if (!valid[c]) continue;
+        if (!cov[c]) { fill[c] = 1; nf++; continue; }
+        for (const [a, b] of [[i - 1, j], [i + 1, j], [i, j - 1], [i, j + 1]]) if (a >= 0 && b >= 0 && a < W && b < Hh && valid[b * W + a] && !cov[b * W + a]) { fill[c] = 2; break; }
+      }
+      const cellA = du * dv; stats[kind] += nf * cellA; stats.surface += nv0 * cellA; stats.scanned += ns * cellA;
+      if (!nf) return;
+      // köşe ızgarası (paylaşımlı köşe, renk = komşu hücrelerin ortalaması)
+      const vid = new Int32Array((W + 1) * (Hh + 1)).fill(-1);
+      const vert = (i, j) => {
+        const k = j * (W + 1) + i; if (vid[k] >= 0) return vid[k];
+        let r = 0, g = 0, bl = 0, n = 0;
+        for (const [a, b] of [[i - 1, j - 1], [i, j - 1], [i - 1, j], [i, j]]) { if (a < 0 || b < 0 || a >= W || b >= Hh) continue; const f = b * W + a; if (!valid[f]) continue; r += cr[f * 3]; g += cr[f * 3 + 1]; bl += cr[f * 3 + 2]; n++; }
+        const a = i * du, b = j * dv;
+        pos.push(O[0] + U[0] * a + V[0] * b - N[0] * back, O[1] + U[1] * a + V[1] * b - N[1] * back, O[2] + U[2] * a + V[2] * b - N[2] * back);
+        nor.push(N[0], N[1], N[2]); col.push(n ? r / n : 128, n ? g / n : 128, n ? bl / n : 128);
+        return (vid[k] = pos.length / 3 - 1);
+      };
+      // üçgen yönü: U × V, N ile aynı yönde olmalı
+      const cx = U[1] * V[2] - U[2] * V[1], cy = U[2] * V[0] - U[0] * V[2], cz = U[0] * V[1] - U[1] * V[0], flip = cx * N[0] + cy * N[1] + cz * N[2] < 0;
+      for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+        const c = j * W + i; if (!fill[c]) continue;
+        const a = vert(i, j), b = vert(i + 1, j), d = vert(i + 1, j + 1), e = vert(i, j + 1);
+        if (flip) idx.push(a, d, b, a, e, d); else idx.push(a, b, d, a, d, e);
+        mark.push(fill[c]);
+      }
+    };
+    const inPoly = (P, x, z) => { let ins = false; for (let i = 0, j = P.length - 1; i < P.length; j = i++) { const [xi, zi] = P[i], [xj, zj] = P[j]; if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) ins = !ins; } return ins; };
+    for (const r of roomsOf(res)) {
+      const P = r.polygon; let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const [x, z] of P) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z); }
+      const outside = (a, b) => !inPoly(P, x0 + a, z0 + b);
+      surface([x0, y0, z0], [1, 0, 0], x1 - x0, [0, 0, 1], z1 - z0, [0, 1, 0], "floor", outside);
+      if (opts.ceiling !== false) surface([x0, y1, z0], [1, 0, 0], x1 - x0, [0, 0, 1], z1 - z0, [0, -1, 0], "ceiling", outside);
+      for (const w of r.walls) {
+        const dx = w.b[0] - w.a[0], dz = w.b[1] - w.a[1], L = Math.hypot(dx, dz); if (L < 0.1) continue;
+        const U = [dx / L, 0, dz / L]; let N = [-U[2], 0, U[0]];
+        const mx = (w.a[0] + w.b[0]) / 2, mz = (w.a[1] + w.b[1]) / 2;
+        if (!inPoly(P, mx + N[0] * 0.1, mz + N[2] * 0.1)) N = [-N[0], 0, -N[2]];
+        const open = (w.openings || []).filter((o) => o.kind !== "görünmeyen");
+        surface([w.a[0], y0, w.a[1]], U, L, [0, 1, 0], H, N, "walls", (a, b) => open.some((o) => a > o.from && a < o.to && b > (o.sill || 0) && b < o.head));
+      }
+    }
+    const out = { pos: new Float32Array(pos), nor: new Float32Array(nor), col: new Uint8Array(col.map((v) => Math.max(0, Math.min(255, Math.round(v))))), idx: new Uint32Array(idx), vcount: pos.length / 3, tcount: idx.length / 3 };
+    stats.filled = stats.floor + stats.walls + stats.ceiling;
+    stats.coverage = stats.surface ? stats.scanned / stats.surface : 0;
+    return { mesh: out, stats, cell: cs };
+  }
+  /** Taranmış ağ + dolgu tek ağ olarak (dışa aktarım ve görüntüleme). mark: dolguyu belirgin renkle göster. */
+  function mergeFill(mesh, fill, mark) {
+    if (!fill || !fill.vcount) return mesh;
+    const n = mesh.vcount, m = fill.vcount, pos = new Float32Array((n + m) * 3), nor = new Float32Array((n + m) * 3), col = new Uint8Array((n + m) * 3), idx = new Uint32Array(mesh.idx.length + fill.idx.length);
+    pos.set(mesh.pos.subarray(0, n * 3)); pos.set(fill.pos, n * 3); if (mesh.nor) nor.set(mesh.nor.subarray(0, n * 3)); nor.set(fill.nor, n * 3);
+    if (mesh.col) col.set(mesh.col.subarray(0, n * 3)); col.set(fill.col, n * 3);
+    if (mark) for (let k = n * 3; k < (n + m) * 3; k += 3) { col[k] = Math.round(col[k] * 0.35 + 80 * 0.65); col[k + 1] = Math.round(col[k + 1] * 0.35 + 220 * 0.65); col[k + 2] = Math.round(col[k + 2] * 0.35 + 200 * 0.65); }
+    idx.set(mesh.idx); for (let k = 0; k < fill.idx.length; k++) idx[mesh.idx.length + k] = fill.idx[k] + n;
+    return { pos, nor, col, idx, vcount: n + m, tcount: idx.length / 3, filled: m };
+  }
   function buildCleanModel(res, raw, opts = {}) {
     const rooms = roomsOf(res), y0 = res.floorY, y1 = res.ceilingY ?? (res.floorY + res.height), H = y1 - y0;
     const pos = [], nor = [], col = [], idx = [];
@@ -2609,7 +2741,7 @@
   return {
     mul4, perspective, lookAt, invertRigid, unprojectToView, transformPoint,
     TSDFVolume, blockOwner, removeSmallComponents, analyzeMesh, traceOuter, simplifyClosed,
-    writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, triangulate,
+    writePLY, parsePLY, computeNormals, writeOBJ, floorPlanSVG, floorPlanDXF, buildCleanModel, autoComplete, mergeFill, floorFromPlanes, triangulate,
     projFromIntrinsics, nativeFrames, focusReport, RoomTracker, DepthFixNet, fixDepth, DEPTH_RULES,
     SplatBuilder, buildSplats, fillSplatHoles, splatsFromMesh, writeSplatPLY, parseSplatPLY, colmapModel, zipStore, crc32, encodePNG, sharpness,
   };

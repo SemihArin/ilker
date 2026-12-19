@@ -13,6 +13,15 @@ derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek m
 (SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
 3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
 
+## Zemin tanıma ve otomatik tamamlama (v11.1, oda modları)
+
+- **Zemin tanıma (telefonda, canlı):** oda modlarında ARCore'un düzlem bulması açık. Tanınan yüzeyler kamera görüntüsünün üstünde ızgaralı, yarı saydam çiziliyor: zemin yeşil, masa gibi diğer yatay yüzeyler camgöbeği, tavan açık mavi, duvarlar mor. Zemin = kameranın en az 40 cm altındaki en alçak büyük yatay yüzey. Ekranda "Zemin tanındı: 3,2 m² · telefon zeminden 1,38 m yukarıda · duvar düzlemi 4" yazıyor; zemin yoksa "Zemin aranıyor: telefonu biraz aşağı eğ". "Yüzeyler" düğmesi çizimi açıp kapatır.
+- **Kayıt:** ARCore'un düzlemleri (tür, yükseklik, alan, merkez, normal, çokgen) `meta.json` içine `arPlanes` olarak yazılıyor.
+- **Zemin ipucu (işlemede):** ağda birden çok yatay katman varsa ARCore'un zeminiyle örtüşen seçiliyor; zemin ağda hiç görülmediyse zemin yüksekliği doğrudan ARCore'dan alınıyor. Sentetik testte zemini silinmiş bir taramada eski yöntem masa üstünü (-0,70 m) zemin sandı; ARCore düzlemiyle zemin -1,451 m (gerçek -1,45) bulundu.
+- **Otomatik tamamlama:** oda düzeninden (zemin, duvarlar, tavan) 5 cm hücreler çıkarılıyor; taranmış köşesi olmayan hücreler dolduruluyor. Kapı, pencere ve geçitler açık kalıyor. Dolgunun rengi aynı yüzeyde taranmış komşu hücrelerden yayılıyor; dolgu yüzeyin 1 cm arkasına konuyor ve deliğin kenarından bir hücre taşıyor, böylece taranmış yüzey önde kalıyor ve çatlak kalmıyor. Sonuç ekranında "Model: tamamlanmış" görünümü (varsayılan) ve dolguyu nane yeşili gösteren "Tamamlananları göster" düğmesi var. Ölçüler dolgudan etkilenmez; PLY/OBJ dışa aktarımı görünen modeli (dolgulu, işaretsiz) yazar.
+
+Sentetik L-oda testi: zeminden 0,64 m² ve duvardan 0,60 m² kesildi; dolgu +0,61 ve +0,54 m² arttı, kapı ve pencere içinde dolgu yok, süre ~0,2 sn. Mobilya arkası ve altı da "taranmamış" sayılıp dolar (görünmez, ama dolgu alanına girer).
+
 ## Kimlikli noktalar, ortak konum çözümü ve nesneyi masadan ayırma (v11)
 
 Gerçek v10.6 taramasında 72 fotoğrafta yalnızca 263 nokta eşleşebildi; fotoğraflar 3–4 kümeye ayrıldı ve model parça parça çıktı. Sebep: fotoğraflar arası eşleştirme ARCore'un konumuna dayanıyordu, konum kayınca eşleşme bulunamıyordu.

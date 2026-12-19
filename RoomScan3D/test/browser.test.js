@@ -206,11 +206,16 @@ function mockXR(REPEAT) {
     const txt = require("fs").readFileSync(await dl.path(), "utf8");
     assert(txt.startsWith(head), btn + " içeriği");
   }
-  // Görünümler: foto → ham → temiz → foto
+  // Görünümler: foto → ham → tamamlanmış (otomatik dolgu) → temiz → foto
   await page.click("#vModel");
   assert.strictEqual(await page.textContent("#vModel"), "Model: ham");
   await page.click("#vModel");
+  assert.strictEqual(await page.textContent("#vModel"), "Model: tamamlanmış");
+  assert(/otomatik tamamlandı/.test(await page.textContent("#viewerInfo")), "dolgu alanı gösterilmeli");
+  assert(!(await page.$eval("#vMark", (e) => e.classList.contains("hidden"))), "tamamlananları göster düğmesi");
+  await page.click("#vModel");
   assert.strictEqual(await page.textContent("#vModel"), "Model: temiz");
+  assert(await page.$eval("#vMark", (e) => e.classList.contains("hidden")), "temiz modelde işaret düğmesi gizli");
   await page.screenshot({ path: path.join(shots, "result-clean.png") });
   await page.click("#vModel");
   assert.strictEqual(await page.textContent("#vModel"), "Model: foto");

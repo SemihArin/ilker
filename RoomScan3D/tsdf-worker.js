@@ -143,11 +143,14 @@ async function handle(m) {
       if (shards.length) await gatherShards();
       if (tvol && tvol !== vol) tvol = null;
       const mesh = vol.extractMesh({ minWeight: m.minWeight });
-      const room = ScanCore.analyzeMesh(mesh, { trajectory: vol.trajectory, voxel: vol.voxel });
+      const room = ScanCore.analyzeMesh(mesh, { trajectory: vol.trajectory, voxel: vol.voxel, arPlanes: m.planes });
       if (room.grid) { delete room.grid.core; delete room.grid.shell; }
+      // otomatik tamamlama: taranmamış zemin/duvar/tavan hücreleri (kapı/pencere açık)
+      let fill = null; try { fill = room.ok ? ScanCore.autoComplete(room, mesh) : null; } catch (e) { console.warn(e); }
       if (keys.length) meshCopy = { pos: mesh.pos.slice(), nor: mesh.nor.slice(), col: mesh.col.slice(), vcount: mesh.vcount };
-      self.postMessage({ type: "mesh", mesh, room, trajectory: vol.trajectory, voxel: vol.voxel, ms: performance.now() - t0, keys: keys.length },
-        [mesh.pos.buffer, mesh.nor.buffer, mesh.col.buffer, mesh.idx.buffer]);
+      const fb = fill && fill.mesh.vcount ? [fill.mesh.pos.buffer, fill.mesh.nor.buffer, fill.mesh.col.buffer, fill.mesh.idx.buffer] : [];
+      self.postMessage({ type: "mesh", mesh, room, fill, trajectory: vol.trajectory, voxel: vol.voxel, ms: performance.now() - t0, keys: keys.length },
+        [mesh.pos.buffer, mesh.nor.buffer, mesh.col.buffer, mesh.idx.buffer].concat(fb));
       await buildSplats();
     }
   } catch (err) {

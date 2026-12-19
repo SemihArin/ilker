@@ -20,7 +20,9 @@ const { makeNativeRecording } = require("./native-rec.js");
   });
   files.set("frames.bin", Buffer.from(rec.bin));
   files.set("keys.json", Buffer.from(JSON.stringify(keys)));
-  const meta = { format: "roomscan3d-native", version: 1, device: { manufacturer: "Xiaomi", model: "Test" }, cameraConfig: { cpu: "480x270", depthSensor: false }, frames: rec.poses.length, keys: keys.length };
+  const meta = { format: "roomscan3d-native", version: 1, device: { manufacturer: "Xiaomi", model: "Test" }, cameraConfig: { cpu: "480x270", depthSensor: false }, frames: rec.poses.length, keys: keys.length,
+    // ARCore'un tanıdığı düzlemler: zemin (sahnenin zemini y=-1.45) + masa üstü
+    arPlanes: [{ type: "up", floor: true, y: -1.45, area: 6.2 }, { type: "up", floor: false, y: -0.70, area: 0.9 }, { type: "vertical", y: 0, area: 4 }] };
   files.set("meta.json", Buffer.from(JSON.stringify(meta)));
 
   process.env.PORT = "8766";
@@ -75,11 +77,33 @@ const { makeNativeRecording } = require("./native-rec.js");
   console.log("Odak notu:", fm && fm[0]);
   assert(fm && +fm[1] < 5, "odak raporu notu");
   assert(notes.includes("Yerel tarama: Xiaomi Test"), "yerel tarama notu");
+  // zemin tanıma + otomatik tamamlama
+  assert(/Zemin yüksekliği ARCore'un tanıdığı zemin düzlemiyle doğrulandı/.test(notes), "ARCore zemini notu");
+  const fm2 = notes.match(/yüzeyin %(\d+)'i tarandı; taranmamış ([\d,]+) m²/);
+  console.log("  otomatik tamamlama:", fm2 && fm2[0]);
+  assert(fm2 && +fm2[1] > 50 && parseFloat(fm2[2].replace(",", ".")) > 0.5, "otomatik tamamlama notu");
+  const fillInfo = await page.evaluate(() => ({ modes: viewModes(), raw: current.raw.vcount, fill: current.fill.mesh.vcount, stats: current.fill.stats })); // eslint-disable-line no-undef
+  assert(fillInfo.modes.includes("tamamlanmış") && fillInfo.fill > 100, "tamamlanmış görünüm: " + JSON.stringify(fillInfo.modes));
   if (NN) assert(notes.includes("sinir ağıyla ayıklandı"), "sinir ağı notu");
   const sp = await page.evaluate(() => ({ n: current.splats.count, keys: current.keys.length, view: current.view, Pc: !!current.keys[0].Pc })); // eslint-disable-line no-undef
   console.log("Splat:", sp);
   assert(sp.n > 100000 && sp.keys === keys.length && sp.view === "foto" && sp.Pc, "splatlar");
   assert(await page.$eval("#saveServer", (e) => e.classList.contains("hidden")), "sunucuya kaydet gizli");
+  // tamamlanmış görünüm + işaretli dolgu; dışa aktarım işaretsiz birleşik ağı kullanır
+  await page.evaluate(() => setView("tamamlanmış")); // eslint-disable-line no-undef
+  await page.click("#vMark");
+  const fv = await page.evaluate(() => ({ exp: current.mesh.vcount, raw: current.raw.vcount, fill: current.fill.mesh.vcount, info: document.querySelector("#viewerInfo").textContent, mark: document.querySelector("#vMark").classList.contains("on") })); // eslint-disable-line no-undef
+  console.log("Tamamlanmış görünüm:", fv);
+  assert(fv.mark && fv.exp === fv.raw + fv.fill && /otomatik tamamlandı/.test(fv.info), "tamamlanmış görünüm ve dışa aktarım");
+  await page.evaluate(() => { V.pitch = 1.1; redraw(); }); // eslint-disable-line no-undef
+  if (process.env.SHOT_FILL) {
+    console.log("  ham renk ortalaması:", await page.evaluate(() => { const c = current.raw.col; let s = 0; for (let i = 0; i < c.length; i += 30) s += c[i]; return s / (c.length / 30); })); // eslint-disable-line no-undef
+    await page.screenshot({ path: process.env.SHOT_FILL });
+    await page.evaluate(() => { V.mode = 2; updateColorBtn(); redraw(); }); // eslint-disable-line no-undef
+    await page.screenshot({ path: process.env.SHOT_FILL.replace(/\.png$/, "_golge.png") });
+    await page.evaluate(() => { V.mode = 0; updateColorBtn(); redraw(); }); // eslint-disable-line no-undef
+  }
+  await page.click("#vMark");
   await page.screenshot({ path: path.join(__dirname, "..", "test-output", "native-foto.png") });
   await page.click("#dlColmap");
   await page.waitForFunction(() => window.__saved.length >= 1, null, { timeout: 60000 });

@@ -121,6 +121,7 @@ table.walls td:last-child{color:var(--muted)}
       <button class="btn on" id="vOutline">Duvar çizgileri</button>
       <button class="btn" id="vModel" title="Foto: kamera görüntülerinden fotogerçekçi yüzey · Ham: taranan mesh · Temiz: düz duvarlar, kapı/pencere boşlukları">Model: ham</button>
       <button class="btn" id="vPath" title="Anahtar karelerin çekildiği kamera yolu">Kamera yolu</button>
+      <button class="btn hidden" id="vMark" title="Otomatik tamamlanan (taranmamış) yerleri nane yeşili göster">Tamamlananları göster</button>
       <label class="row" id="clipRow" style="padding:0 6px">Tavanı kes <input type="range" id="vClip" min="0" max="1000" value="1000"></label>
     </div>
   </div>
@@ -521,7 +522,7 @@ async function importNative(id) {
     AR.native.focus = C.focusReport(samples);
     AR.stats.frames = n;
     busy("Mesh ve oda ölçüleri hesaplanıyor…");
-    worker.postMessage({ type: "finish" });
+    worker.postMessage({ type: "finish", planes: meta.arPlanes || null }); // ARCore'un tanıdığı düzlemler: zemin ipucu
   } catch (e) { busy(null); alert("Kayıt işlenemedi: " + e.message); }
 }
 /* ---------------- Nesne modu: fotoğraflardan ayrıntılı model (mvs.js, mvs-worker.js) ---------------- */
@@ -1052,7 +1053,7 @@ function onMesh(m) {
   if (!m.keys) { AR.worker.terminate(); AR.worker = null; }
   const mesh = m.mesh;
   if (!mesh.vcount) { alert("Yüzey çıkarılamadı. Daha uzun ve yavaş tara."); return; }
-  openResult(mesh, m.room, { title: AR.native ? AR.native.id : "Yeni tarama", measures: AR.measures, source: "ar", voxel: m.voxel, trajectory: m.trajectory, depthType: AR.depthType, ms: m.ms, native: AR.native || null, track: AR.track ? AR.track.stats : null });
+  openResult(mesh, m.room, { title: AR.native ? AR.native.id : "Yeni tarama", measures: AR.measures, source: "ar", voxel: m.voxel, trajectory: m.trajectory, depthType: AR.depthType, ms: m.ms, native: AR.native || null, track: AR.track ? AR.track.stats : null, fill: m.fill || null, arPlanes: AR.native && AR.native.meta ? AR.native.meta.arPlanes : null });
   if (AR.native) AR.native = null;
   if (m.keys) { current.splatPending = true; $("#viewerInfo").textContent = `Fotogerçekçi model: 0/${m.keys} foto…`; }
 }
@@ -1076,7 +1077,7 @@ let viewer = null, current = null;
 
 function openResult(mesh, room, meta) {
   show("#result");
-  current = { mesh, room, meta, date: new Date().toISOString(), raw: mesh, clean: null, view: "ham", splats: meta.splats || null, keys: null };
+  current = { mesh, room, meta, date: new Date().toISOString(), raw: mesh, clean: null, view: "ham", splats: meta.splats || null, keys: null, fill: meta.fill && meta.fill.mesh && meta.fill.mesh.vcount ? meta.fill : null, filled: null, markFill: false };
   if (room && room.ok && mesh.idx) { try { current.clean = C.buildCleanModel(room, mesh, { ceiling: true }); } catch (e) { console.warn(e); } }
   $("#resultTitle").textContent = meta.title || "3D oda modeli";
   const obj = !!meta.object; // nesne modelinde oda öğeleri gizlenir
@@ -1090,7 +1091,7 @@ function openResult(mesh, room, meta) {
   log(meta.source === "server" ? "Sunucudan yüklendi: " + meta.file : meta.ms ? `Mesh ve oda analizi ${Math.round(meta.ms)} ms sürdü.` : "");
   renderDims(room, meta);
   setupViewer(mesh, room);
-  setView(current.splats ? "foto" : "ham");
+  setView(current.splats ? "foto" : current.fill ? "tamamlanmış" : "ham");
   $("#plan").innerHTML = room && room.ok ? C.floorPlanSVG(room, meta.title) : '<div style="padding:20px;color:#555">Kat planı için yeterli veri yok.</div>';
   const mp = $("#measPanel");
   mp.classList.toggle("hidden", !(meta.measures && meta.measures.length));
@@ -1169,6 +1170,9 @@ function renderDims(room, meta) {
   else   if (seen < tot * 0.6) notes.push(`Zeminin yalnızca ~%${Math.round((100 * seen) / tot)}'i görüldü (mobilya altı normaldir).`);
   if (multi) notes.push("Odalar kapı ve dar geçitlerden ayrıldı. Ortak kapı her iki odanın duvar listesinde görünür.");
   notes.push("Net duvar alanından kapı ve pencereler düşülmüştür. Ölçüler ARCore derinliğine dayanır; tipik hata %1–3.");
+  const fl = meta && meta.fill && meta.fill.stats;
+  if (fl) notes.push(`Otomatik tamamlama: yüzeyin %${Math.round(fl.coverage * 100)}'i tarandı; taranmamış ${fmt1(fl.filled)} m² (zemin ${fmt1(fl.floor)}, duvar ${fmt1(fl.walls)}, tavan ${fmt1(fl.ceiling)} m²) komşu yüzeyin rengiyle dolduruldu. Kapı, pencere ve geçitler açık bırakıldı. Mobilya arkası/altı da dolgu sayılır. Görmek için "Tamamlananları göster"; ölçüler dolgudan etkilenmez.`);
+  if (room.floorSource && room.floorSource !== "ağ") notes.push(room.floorSource === "ARCore" ? "Zemin ağda yeterince görülmedi; zemin yüksekliği ARCore'un tanıdığı zemin düzleminden alındı." : "Zemin yüksekliği ARCore'un tanıdığı zemin düzlemiyle doğrulandı.");
   const fr = meta && meta.native && meta.native.focus;
   if (fr) notes.push(fr.ok
     ? `Odak ile mesafe: mercek odağından hesaplanan mesafe ARCore derinliğiyle karşılaştırıldı (${fr.tested} bağımsız kare, ${fmtM(fr.dRange[0])}–${fmtM(fr.dRange[1])}): ortanca sapma %${(fr.medRelErr * 100).toFixed(1)}, %90'ı %${(fr.p90RelErr * 100).toFixed(1)} içinde. Ölçüler derinlikten alınır; odak bağımsız bir sağlama olarak kullanılır.`
@@ -1315,13 +1319,20 @@ $("#vColor").onclick = () => { V.mode = (V.mode + 1) % 3; updateColorBtn(); redr
 $("#vTop").onclick = () => { V.pitch = 1.55; V.yaw = -(current?.room?.angle || 0); redraw(); };
 $("#vReset").onclick = () => { resetView(); redraw(); };
 $("#vOutline").onclick = () => { V.outline = !V.outline; $("#vOutline").classList.toggle("on", V.outline); redraw(); };
-function viewModes() { return [current.splats && "foto", "ham", current.clean && "temiz"].filter(Boolean); }
+function viewModes() { return [current.splats && "foto", "ham", current.fill && "tamamlanmış", current.clean && "temiz"].filter(Boolean); }
+// taranmış ağ + otomatik dolgu (işaretli: dolgu nane yeşili tonunda)
+function filledMesh() {
+  const k = current.markFill ? "filledMark" : "filled";
+  if (!current[k]) current[k] = C.mergeFill(current.raw, current.fill.mesh, current.markFill);
+  return current[k];
+}
 function setView(v) {
   if (!current) return;
   const prev = current.view; current.view = v;
   const modes = viewModes();
   $("#vModel").textContent = "Model: " + v; $("#vModel").disabled = modes.length < 2; $("#vModel").classList.toggle("on", v !== "ham");
   $("#vColor").disabled = v === "foto";
+  $("#vMark").classList.toggle("hidden", v !== "tamamlanmış"); $("#vMark").classList.toggle("on", !!current.markFill);
   if (v === "foto") {
     if (viewer.splat && viewer.splatSrc !== current.splats) { viewer.splat.set(current.splats); viewer.splatSrc = current.splats; }
     if (!viewer.splat && viewer.splatSrc !== current.splats) { viewer.base.setPoints(current.splats.pos, current.splats.col, current.splats.count); viewer.splatSrc = current.splats; viewer.points = false; }
@@ -1329,9 +1340,10 @@ function setView(v) {
     redraw();
   } else {
     if (prev === "foto" && !viewer.splat) viewer.splatSrc = null;
-    setupViewer(v === "temiz" ? current.clean : current.raw, current.room, true);
-    const m = v === "temiz" ? current.clean : current.raw;
-    $("#viewerInfo").textContent = m.idx ? `${m.tcount.toLocaleString("tr-TR")} üçgen` : `${m.vcount.toLocaleString("tr-TR")} nokta`;
+    const m = v === "temiz" ? current.clean : v === "tamamlanmış" ? filledMesh() : current.raw;
+    if (v !== "temiz") current.mesh = v === "tamamlanmış" && current.markFill ? (current.filled || (current.filled = C.mergeFill(current.raw, current.fill.mesh, false))) : m; // dışa aktarım: görünen model (işaretsiz)
+    setupViewer(m, current.room, true);
+    $("#viewerInfo").textContent = (m.idx ? `${m.tcount.toLocaleString("tr-TR")} üçgen` : `${m.vcount.toLocaleString("tr-TR")} nokta`) + (v === "tamamlanmış" ? ` · ${fmt1(current.fill.stats.filled)} m² otomatik tamamlandı` : "");
   }
 }
 function updateExportButtons() {
@@ -1340,6 +1352,7 @@ function updateExportButtons() {
   $("#vPath").disabled = !(current.meta.camPath && current.meta.camPath.length > 1);
 }
 $("#vModel").onclick = () => { if (!current) return; const m = viewModes(); setView(m[(m.indexOf(current.view) + 1) % m.length]); };
+$("#vMark").onclick = () => { if (!current || !current.fill) return; current.markFill = !current.markFill; setView("tamamlanmış"); };
 $("#vPath").onclick = () => { V.path = !V.path; $("#vPath").classList.toggle("on", V.path); redraw(); };
 $("#vClip").oninput = (e) => { V.clip = e.target.value / 1000; redraw(); };
 
@@ -1429,8 +1442,9 @@ function openPLY(buf, meta) {
   const rep = get("report"), traj = get("traj") || [];
   const voxel = rep?.voxel_m || 0.03;
   let room = null;
-  if (m.idx) { if (!m.nor) m.nor = C.computeNormals(m); room = C.analyzeMesh(m, { trajectory: traj, voxel }); }
-  openResult(m, room, Object.assign({ voxel, measures: [], trajectory: traj, depthType: rep?.depth_type }, meta));
+  let fill = null;
+  if (m.idx) { if (!m.nor) m.nor = C.computeNormals(m); room = C.analyzeMesh(m, { trajectory: traj, voxel }); try { fill = room.ok ? C.autoComplete(room, m) : null; } catch (e) { console.warn(e); } }
+  openResult(m, room, Object.assign({ voxel, measures: [], trajectory: traj, depthType: rep?.depth_type, fill }, meta));
 }
 $("#plyFile").onchange = async (e) => { const f = e.target.files[0]; if (f) openPLY(await f.arrayBuffer(), { title: f.name, source: "file" }); e.target.value = ""; };
 
