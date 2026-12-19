@@ -939,7 +939,9 @@ function renderDims(room, meta) {
   if (rooms.some((r) => !r.closed)) notes.push("Oda sınırı kapanmadı (büyük açıklık ya da taranmamış duvar). Alan, taranan bölgeyle sınırlıdır.");
   if (rooms.some((r) => r.walls.some((w) => w.openings.some((o) => o.kind === "görünmeyen")))) notes.push("Turuncu kesikli kısımlarda duvar görünmedi (mobilya arkası ya da taranmadı); sınır komşu duvarlardan tamamlandı.");
   const seen = sum((r) => r.scannedFloorArea || 0), tot = sum((r) => r.area);
-  if (seen < tot * 0.6) notes.push(`Zeminin yalnızca ~%${Math.round((100 * seen) / tot)}'i görüldü (mobilya altı normaldir).`);
+  // Kapanmamış ve zemininin çoğu görülmemiş oda: alan tahmini taranmamış bölgeye taşar → açıkça güvenilmez denir
+  if (rooms.some((r) => !r.closed) && seen < tot * 0.35) notes.unshift(`⚠ Tarama yetersiz: zeminin yalnızca ~%${Math.round((100 * seen) / tot)}'i görüldü ve oda sınırı kapanmadı. Alan ve ölçüler GÜVENİLMEZ. Odayı yavaşça baştan sona dolaşarak (duvarlar, köşeler, tavan) yeniden tara.`);
+  else   if (seen < tot * 0.6) notes.push(`Zeminin yalnızca ~%${Math.round((100 * seen) / tot)}'i görüldü (mobilya altı normaldir).`);
   if (multi) notes.push("Odalar kapı ve dar geçitlerden ayrıldı. Ortak kapı her iki odanın duvar listesinde görünür.");
   notes.push("Net duvar alanından kapı ve pencereler düşülmüştür. Ölçüler ARCore derinliğine dayanır; tipik hata %1–3.");
   const fr = meta && meta.native && meta.native.focus;
@@ -950,7 +952,7 @@ function renderDims(room, meta) {
   if (ts) notes.push(`Sanal oda takibi: ${ts.frames} kare odaya hizalandı; ${ts.ignored} küçük sapma yok sayıldı, ${ts.corrections} kayma düzeltildi, ${ts.relocs} kez telefon yeniden bulundu` + (ts.verifiedJumps || ts.unverifiedJumps ? `, ARCore konum sıçramalarından ${(ts.verifiedJumps || 0) + (ts.unverifiedJumps || 0)} tanesi modelle tutarlı bulunup aynen kabul edildi` : "") +
     (ts.arJumps ? ` (ARCore ${ts.arJumps} kez sıçradı)` : "") + (ts.replayed ? `; kayıp sırasında bekletilen ${ts.replayed} kare doğru konumla geri işlendi` : "") + (ts.held - (ts.replayed || 0) > 0 ? `; konumu doğrulanamayan ${ts.held - (ts.replayed || 0)} kare modele katılmadı` : "") + (ts.resumed ? `; ${ts.resumed} kez "yeni bölge" olarak devam edildi` : "") + ".");
   const nm = meta && meta.native && meta.native.meta;
-  if (nm) notes.push(`Yerel tarama: ${nm.device.manufacturer} ${nm.device.model}, kamera ${nm.cameraConfig.cpu || "?"}${nm.cameraConfig.depthSensor ? " + ToF" : ""}, ${nm.frames} derinlik karesi, ${nm.keys} tam çözünürlüklü foto; düşük güvenli derinlik pikselleri atıldı.`);
+  if (nm) notes.push(`Yerel tarama: ${nm.device.manufacturer} ${nm.device.model}, kamera ${nm.cameraConfig.cpu || "?"}${nm.cameraConfig.depthSensor ? " + ToF" : ""}, ${nm.frames} derinlik karesi, ${nm.keys} tam çözünürlüklü foto. Ham derinliğin boş ya da güvensiz kaldığı yerler (beyaz duvar gibi dokusuz yüzeyler) ARCore'un yoğun derinliğiyle düşük ağırlıkla dolduruldu.`);
   $("#dimsNote").innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join("");
 }
 

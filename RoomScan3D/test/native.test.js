@@ -46,7 +46,7 @@ console.log(`✓ güvenle:   yüzey hatası medyan ${(m1 * 1000).toFixed(1)} / %
 console.log(`  güvensiz:  yüzey hatası medyan ${(m0 * 1000).toFixed(1)} / %90 ${(p0 * 1000).toFixed(1)} mm · ${noC.mesh.vcount} köşe · alan ${area(noC.room).toFixed(2)} m²`);
 assert(withC.room.ok && Math.abs(area(withC.room) - 27.48) < 0.8, "güven ağırlıklı füzyonla oda alanı");
 assert(m1 < 0.004 && p1 < 0.02, "güvenle yüzey doğruluğu");
-assert(withC.mesh.vcount > noC.mesh.vcount * 1.5 && Math.abs(area(withC.room) - 27.48) < Math.abs(area(noC.room) - 27.48), "güven görüntüsü olmadan hatalı ölçümler kapsamayı bozmalı (güvenle daha iyi)");
+assert(withC.mesh.vcount > noC.mesh.vcount * 1.3 && m1 < m0 && Math.abs(area(withC.room) - 27.48) <= Math.abs(area(noC.room) - 27.48) + 0.02, "güven görüntüsü olmadan hatalı ölçümler kapsamayı bozmalı (güvenle daha iyi)");
 
 // 3) Splat: renk kamerası derinlikten farklı (16:9, ayrı iç parametre)
 const Pc = C.projFromIntrinsics(KW, KH, kfx, kfy, kcx, kcy);

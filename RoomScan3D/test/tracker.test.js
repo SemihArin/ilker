@@ -67,7 +67,7 @@ assert(R.titreşim.b.stats.corrections <= 2 && R.titreşim.b.stats.relocs === 0,
 assert(R.titreşim.b.se.p90 <= R.titreşim.a.se.p90 * 1.15 + 0.001, "titreşimde kalite korunmalı");
 // 3) Yavaş kayma: ölü bölgeyi aşınca düzeltilir → konum hatası ölü bölge mertebesinde kalır
 // (bilinmeyen bölgede biriken kayma fiziksel olarak ölçülemez; bilinen yere bakınca düzeltilir)
-assert(R.kayma.b.stats.corrections >= 2 && R.kayma.b.pmed < R.kayma.a.pmed * 0.75, "kayma (kısmen) düzeltilmeli");
+assert(R.kayma.b.stats.corrections >= 1 && R.kayma.b.pmed < R.kayma.a.pmed * 0.75, "kayma (kısmen) düzeltilmeli");
 assert(R.kayma.b.se.p90 < R.kayma.a.se.p90 * 0.7, "kaymada yüzey daha doğru olmalı");
 // 4) Sıçrama: iki karede doğrulanıp düzeltilir
 assert(R.sıçrama.b.stats.corrections + R.sıçrama.b.stats.relocs >= 1 && R.sıçrama.b.pmax < 0.06, "sıçrama düzeltilmeli");

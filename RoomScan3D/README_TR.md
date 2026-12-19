@@ -13,6 +13,18 @@ derinlik zaten ARCore'dan geldiği için ağa gerek yoktur; ölçüler gerçek m
 (SuperSplat, LichtFeld Studio açar) ve **COLMAP veri seti** olarak da indirilebilir; bilgisayarda gerçek
 3D Gaussian Splatting eğitimi bu veri setiyle doğrudan yapılabilir.
 
+## Gerçek telefon verisine göre düzeltme (v10.2)
+
+İlk gerçek tarama (Redmi Note 12 Pro) çok seyrek çıktı. ARCore belgeleri ve resmi `raw_depth_java` örneği okunup şunlar uygulandı:
+
+- **Derinlik kipi:** her zaman `AUTOMATIC` (destekleniyorsa). Bu kipte hem ham derinlik + güven hem yoğun derinlik alınır. Belgeye göre dokusuz yüzeyler (beyaz duvar) ham derinlikte güven 0 alır; bu pikseller yoğun derinlikle (0,3–5 m) düşük güvenle (50) doldurulur.
+- **Kamera pozu:** derinlik görüntüsü, alındığı karenin güncel pozuyla yerleştirilir (resmi örnekteki gibi). Yeni olmayan görüntüyü ARCore bu kareye yeniden yansıtır; eski zaman damgasının pozu kullanılmaz.
+- **Füzyon ağırlığı:** eski `güven/255 × 1,5/d²` ağırlığı gerçek veride (düşük güven, 2–4 m) yüzeyleri mesh eşiğine hiç ulaştırmıyordu. Yeni: `(0,3 + 0,7·güven/255) × min(1, max(0,25, 1,2/d))`. Splat eşiği 1 → 0,5.
+- **Nokta haritası:** doldurulmuş pikseller de çok açılı doğrulamaya katılır (asılı kalma yine doğrulama ve oyma ile engellenir).
+- **Uyarı:** oda sınırı kapanmamış ve zeminin %35'inden azı görülmüşse ölçüler "güvenilmez" diye işaretlenir.
+
+Ölçüm (sentetik oda, beyaz duvar benzetimi: piksellerin %80'i güven 50, ±%1 gürültü): eski ağırlıkla her 3. karede 182 köşe (oda bulunamadı), her 6. karede 0 köşe; yenisinde 61 bin / 6,6 bin köşe. Tüm karelerle eski 16,6 m² (tek oda, eksik), yeni 27,46 m² (gerçek 27,48). Gerçek Kinect kaydında (TUM) doğruluk aynı (ortanca 16,7 → 16,9 mm), kapsama %97,8 → %98,2. Yan etki: sentetik yavaş kayma testinde sanal oda düzeltmesi biraz zayıfladı (yüzey %90: 158 mm, takipsiz 232 mm).
+
 ## Yöntem (araştırmaya dayalı)
 
 | Aşama | Ne yapılıyor | Dayanak |

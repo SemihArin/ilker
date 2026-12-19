@@ -187,8 +187,9 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
                 Capabilities.pickConfig(s)?.let { s.cameraConfig = it; configInfo = Capabilities.describe(it) }
                 val cfg = Config(s)
                 depthModeName = when {
-                    // sanal oda: yoğun derinlik (ham derinlik + güven de bu kipte alınabilir)
-                    room && s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> { cfg.depthMode = Config.DepthMode.AUTOMATIC; "automatic+raw" }
+                    // AUTOMATIC kipinde hem ham derinlik + güven hem de yoğun derinlik alınır (ARCore belgesi). Ham derinlik
+                    // dokusuz yüzeyde (beyaz duvar) güven 0 verir; o pikseller yoğun derinlikle doldurulur → her iki kipte de
+                    s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> { cfg.depthMode = Config.DepthMode.AUTOMATIC; "automatic+raw" }
                     s.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY) -> { cfg.depthMode = Config.DepthMode.RAW_DEPTH_ONLY; "raw" }
                     s.isDepthModeSupported(Config.DepthMode.AUTOMATIC) -> { cfg.depthMode = Config.DepthMode.AUTOMATIC; "automatic" }
                     else -> ""
@@ -298,7 +299,6 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         val pose = FloatArray(16); cam.pose.toMatrix(pose, 0)
         prevPose?.let { omega = motion(it, pose, t - prevT).first }
         prevPose = pose; prevT = t
-        poseHist.addLast(frame.timestamp to pose); if (poseHist.size > 60) poseHist.removeFirst()
 
         // Odak meta verisi (her karede)
         var lensState = -1; var afState = -1
@@ -327,11 +327,12 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         }
         if (depthImg == null) return
         try {
-            // Aynı derinlik görüntüsü bir daha yazılmaz. ARCore derinliği kameradan daha seyrek ve biraz gecikmeli
-            // üretir: görüntünün zaman damgasındaki kamera pozu geçmişten alınır (yoksa güncel poz).
+            // Aynı derinlik görüntüsü bir daha yazılmaz (ARCore belgesi: zaman damgası öncekiyle aynıysa yeni veri yoktur).
+            // Görüntü bu kareye hizalı verilir (yeni değilse ARCore cihaz hareketine göre bu kareye yeniden yansıtır);
+            // ARCore'un raw_depth örneği de noktaları o karenin kamera pozuyla yerleştirir → güncel poz kullanılır.
             if (depthImg.timestamp == lastDepthTs) { diag[D_STALE]++; return }
             lastDepthTs = depthImg.timestamp
-            val dpose = poseAt(depthImg.timestamp) ?: pose
+            val dpose = pose
             if (omega > 2.0f) { diag[D_FAST]++; return } // çok hızlı dönüş (~115°/sn)
             // Hareketsizken aynı görüntüyü tekrar tekrar yazma: 2 cm, 2° ya da 0,15 sn
             lastRecPose?.let { lp ->
@@ -346,9 +347,6 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
         } finally { depthImg.close() }
     }
 
-    // Kamera pozu geçmişi (zaman damgası → poz): gecikmeli derinlik görüntüsünü doğru pozla eşlemek için
-    private val poseHist = ArrayDeque<Pair<Long, FloatArray>>()
-    private fun poseAt(ts: Long): FloatArray? { for ((k, v) in poseHist) if (k == ts) return v; return null }
 
     // Tanı sayaçları: kayıt neden ilerlemiyor?
     private val diag = IntArray(6)
@@ -376,7 +374,7 @@ class ScanActivity : Activity(), GLSurfaceView.Renderer {
             for (i in 0 until W * H) {
                 if (depth[i].toInt() != 0 && (conf[i].toInt() and 255) >= 40) continue
                 val d = dense[i].toInt() and 0xffff
-                if (d in 300..4500) { depth[i] = d.toShort(); conf[i] = 50 }
+                if (d in 300..5000) { depth[i] = d.toShort(); conf[i] = 50 }
             }
         }
 

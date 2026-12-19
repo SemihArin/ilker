@@ -274,12 +274,13 @@
             if (!(d > minD && d < maxD) || pwv === 0) continue;
             // ARCore ham derinlik güveni (yalnızca yerel uygulamada; WebXR vermez): düşük güvenli ölçüm atılır, kalanı ağırlıklanır
             let cwt = 1;
-            if (conf) { const q = conf[pi]; if (q < minConf) continue; cwt = q / 255; }
+            if (conf) { const q = conf[pi]; if (q < minConf) continue; cwt = 0.3 + 0.7 * q / 255; }
             const sdf = d - zc;
             if (sdf < -tr) continue; // yüzeyin çok arkası: gözlenmedi
             const val = sdf >= tr ? 1 : sdf / tr;
-            // ARCore derinlik hatası mesafeyle büyür → yakın ölçümler daha ağır
-            const wm = Math.min(1, Math.max(0.1, 1.5 / (d * d))) * cwt;
+            // ARCore: en doğru aralık 0,5–5 m. Hata mesafeyle büyür → yakın ölçüm daha ağır, ama uzak duvarlar
+            // (2–4 m) modelden düşmesin diye ağırlık 1/d ile yumuşak azalır (eski 1,5/d² gerçek veride çok seyrekti)
+            const wm = Math.min(1, Math.max(0.25, 1.2 / d)) * cwt;
             // geliş açısı yalnızca ETKİYİ belirler (ortalamadaki pay); gözlem sayısı/güven (ağırlık) değişmez, böylece
             // eğik görülen yerler (kapı pervazı, uzak zemin) eşiklerin altında kalıp modelden düşmez
             const wa = wm * (pwv / 255);
@@ -1687,7 +1688,7 @@
   function SplatBuilder(vol, opts = {}) {
     const h = opts.cell || 0.015;          // yüzey örnek aralığı (m)
     const stride = opts.stride || 2;       // anahtar karede piksel adımı
-    const minCos = opts.minCos ?? 0.2, maxD = opts.maxDepth || vol.maxDepth, minW = opts.minWeight ?? 1;
+    const minCos = opts.minCos ?? 0.2, maxD = opts.maxDepth || vol.maxDepth, minW = opts.minWeight ?? 0.5;
     const ih = 1 / h, cells = new Map();
     let n = 0, cap = 1 << 16;
     let P = new Float64Array(cap * 3), Cc = new Float64Array(cap * 3), N = new Float64Array(cap * 3), Wt = new Float64Array(cap), Hit = new Uint16Array(cap);

@@ -41,7 +41,7 @@ class PointMap(val capacity: Int = 250000, private val cell: Float = 0.05f) {
     private fun mark(i: Int) { if (i < dirtyLo) dirtyLo = i; if (i + 1 > dirtyHi) dirtyHi = i + 1 }
 
     var moveForHit = 0.05f          // farklı bakış noktası sayılması için kameranın yer değiştirmesi (m)
-    var minConf = 77                // ham derinlik güveni (0–255): ~%30
+    var minConf = 50                // 50 = yoğun derinlikle doldurulan piksel (beyaz duvar); asılı kalma çok açılı doğrulamayla engellenir
     var verifyBudget = 60000        // kare başına sınanan en çok nokta (tamamı birkaç karede bir taranır)
     var candidateLife = 150         // bu kadar karede doğrulanamayan aday silinir
 
@@ -77,7 +77,7 @@ class PointMap(val capacity: Int = 250000, private val cell: Float = 0.05f) {
 
     /**
      * Bir derinlik karesini işle. depth: mm (0 = yok), conf: 0–255 (50 = ARCore yoğun derinliğinden doldurulmuş
-     * tahmin; doğrulamaya ve yeni noktaya katılmaz). pose: kamera→dünya, sütun öncelikli. fx..cy: derinlik pikseli.
+     * tahmin; çok açılı doğrulamadan geçerse noktaya dönüşür). pose: kamera→dünya, sütun öncelikli. fx..cy: derinlik pikseli.
      */
     fun observe(depth: ShortArray, conf: ByteArray, W: Int, H: Int, fx: Float, fy: Float, cx: Float, cy: Float, pose: FloatArray, step: Int = 3) {
         frame++
